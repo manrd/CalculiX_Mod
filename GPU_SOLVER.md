@@ -30,6 +30,8 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | `CCX_NO_GPU=1` | off | force the OpenMP CSR CG fallback |
 | `CCX_GPU_BLOCK=0` | on | disable the 3x3 node-block path, use the scalar SELL-32 path |
 | `CCX_GPU_COARSE=0` | on (block path) | disable the rigid-body-mode coarse preconditioner (plain block PCG, for A/B) |
+| `CCX_GPU_PREC=1` | off | experimental pure-FP32 block PCG + coarse preconditioner (all matrix values, vectors, state and reductions float32) |
+| `CCX_GPU_PREC=2` | off | experimental mixed solver: float32 matrix + float64 vectors/state inner PCG, with float64 iterative-refinement corrections against the float64 matrix (`CCX_GPU_ETA`, default `1e-2`, sets the inner relative residual target) |
 | `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64) |
 | `CCX_GPU_MAXIT=n` | `100000` | iteration cap before the CPU fallback is used |
 | `CCX_GPU_BATCH=n` | `16` | iterations between host convergence checks |
@@ -221,6 +223,60 @@ bytes per iteration, iterations, bandwidth efficiency, and setup.
 | Padded block slots | 3.4 % at k=20, 6.7 % at k=10, 11.2 % at k=6 | accepted |
 | Assembly AMG (node-block UA K-cycle; smoothed aggregation + rigid modes; SSOR; ILU(0); Chebyshev) | on the k=4 dump: diagonal CG 564 iters; pyamg SA+rigid+GS 144; own SA V-cycle 269; UA K-cycle stalled at relres 2e-3/300; SSOR 935; ILU(0) >3000; Chebyshev 71-155 iters at equal SpMV count | not used: V-cycle costs 3-5 SpMV-equivalents, and the elasticity spectrum (25 % of modes below lambda=0.8 of 5.7) defeats the cheap aggregation variants |
 
+### Precision variants comparison (2026-12-18)
+
+"Only FP32" (`CCX_GPU_PREC=1`): 3x3 block SELL-32 with float32 matrix planes (36 B + 4 B
+index = 40 B/slot vs 76 B) and float32 vectors/state/reductions; same rigid-mode coarse
+preconditioner with float32 kernels (`Q`, `K^{-1}` and reductions float32; `K` built from
+the float32 matrix with six `fk_bpap64` passes). "FP64 only for corrections / where
+strictly necessary" (`CCX_GPU_PREC=2`): float32 matrix planes but float64 vectors and
+float64 CG/coarse kernels (`k_bpap64m` reads float32 blocks, accumulates in float64),
+wrapped in float64 iterative refinement: inner PCG solves `A32 d = r` to
+`||r - A32 d||/||r|| <= eta` (default 1e-2), then the outer residual is recomputed with
+the float64 matrix (`k_bpap64` on a second retained FP64 matrix, 0.8 GB extra VRAM and
+upload) and `x += d` repeats to `||b - A64 x||/||b|| <= 1e-8`. Both are experimental
+env-selected paths; the default solver is unchanged.
+
+cfd-1, RTX 3060 12 GB, `OMP_NUM_THREADS=4`, GPU idle (host busy; same session for all
+three rows of each rung; `field_err_rel` is the closed-form bar check):
+
+| rung | variant | iterations | solve | total wall | field error vs closed form |
+|---|---|---|---|---|---|
+| k=20 | **current FP64 + coarse** | 2192 | 12.70 s | 21.27 s | **1.7486884873e-7 (print floor)** |
+| k=20 | pure FP32 | 5920 (2.70x) | 17.23 s (+36 %) | 25.58 s | **2.48e-1 (24.8 %)** |
+| k=20 | mixed FP32-matrix / FP64 refine | 22,112 inner (10 refs) | 111.36 s (8.8x) | 119.78 s | **9.99e-7 (5.7x print floor)** |
+| k=10 | **current FP64 + coarse** | 1104 | 855.8 ms | 2.05 s | **1.4988758471e-7 (print floor)** |
+| k=10 | pure FP32 | 2912 (2.64x) | 1129.5 ms (+32 %) | 2.28 s | **2.96e-2 (2.96 %)** |
+| k=10 | mixed FP32-matrix / FP64 refine | 4992 inner (5 refs) | 3757.5 ms (4.4x) | 4.87 s | 1.9985e-7 (slightly above floor) |
+| k=4 | **current FP64 + coarse** | 464 | 51.3 ms | 0.284 s | **1.7486884873e-7 (print floor)** |
+| k=4 | pure FP32 | 1360 (2.93x) | 82.5 ms (+61 %) | 0.345 s | **5.28e-3 (0.53 %)** |
+| k=4 | mixed FP32-matrix / FP64 refine | 1408 inner (4 refs) | 222.5 ms (4.3x) | 0.416 s | 1.74868848e-7 (print floor) |
+
+Findings:
+- **Pure FP32 halves the bytes per iteration** (40 B/slot vs 76 B; measured per-iteration
+  time 2.91 vs 5.80 ms at k=20, 2.0x faster, 301 GB/s counted-byte rate) because FP32
+  arithmetic is ~64x faster than FP64 on the RTX 3060 and the matrix traffic halves.
+  But float32 CG loses Krylov orthogonality/uses a 24-bit mantissa matrix and needs
+  **2.6-2.9x more iterations** to reach the `1e-8` residual recurrence, so it is 32-61 %
+  slower than the current solver; much worse, the float32 matrix rounding error explodes
+  with condition number with mesh refinement: **0.53 % at k=4, 3.0 % at k=10, 24.8 % at
+  k=20** on the pure-bending bar. Relaxing tolerance (e.g. `CCX_GPU_TOL=1e-5` at k=4: 768
+  iters instead of 1360) does not remove the matrix-rounding error (still 0.47 %).
+- **Mixed FP32-matrix/FP64-vector does not pay off with iterative refinement**: each
+  inner solve restarts CG from zero, and at k=20 the inner tolerance `eta=1e-2` costs
+  about as many iterations as the full FP64 solve, so 10 refinements need 22,112 inner
+  iterations (8.8x slower); per-iteration time only drops 5.80 -> 5.04 ms because with
+  float64 vectors the SpMV is FP64-FMA bound (94 GFLOPS, ~47 % of the card's FP64 peak)
+  rather than byte-bound. The final solution error `9.99e-7` is still 5.7x above the
+  print floor, so a stricter outer criterion would add more refinements and time.
+- Conclusion: the current **float64 matrix + float64 vectors + rigid-mode coarse
+  preconditioner** remains the only variant that meets the print-floor accuracy at the
+  `1e-8` residual tolerance, and it is also faster than both reduced-precision variants
+  on these stiffness matrices: accuracy-preserving FP32 is not viable for
+  condition-number-growth FEM systems without a fundamentally stronger mixed-precision
+  formulation (e.g. a preconditioner built from a low-precision multigrid, not restarted
+  CG refinement).
+
 ## Byte-per-iteration investigation (round 4, 2026-12-18)
 
 Question: how can the block solver move fewer bytes per iteration (or per solve) without
@@ -307,6 +363,10 @@ Candidate further work (not implemented):
 - `src/preiter.c`, `src/linstatic.c`, `src/nonlingeo.c`, `src/electromagnetics.c`,
   `src/CalculiX.h` -- pass `nactdof, nk, mt, co` through `preiter` to the solver
   (electromagnetics passes NULL/0/0/NULL -> scalar or CPU path).
+- `src/gpu_f32_kernels.h` -- auto-generated float32 variant of the OpenCL kernel source
+  (`double -> float`, kernel prefix `k_ -> fk_`) used by the experimental
+  `CCX_GPU_PREC=1` pure-FP32 path; its OpenCL program is built lazily only when that
+  path is requested, the default FP64 program ignores it.
 
 ## Known limits
 
