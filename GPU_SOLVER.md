@@ -34,8 +34,9 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | `CCX_GPU_PREC=2` | off | experimental mixed solver: float32 matrix + float64 vectors/state inner PCG, with float64 iterative-refinement corrections against the float64 matrix (`CCX_GPU_ETA`, default `1e-2`, sets the inner relative residual target) |
 | `CCX_GPU_AMG=1` | off | experimental **UA-AMG V-cycle preconditioner** for the FP64 block path (6 rigid near-null modes, greedy node aggregation, Chebyshev degree-1/Jacobi smoother, dense coarse inverse); see the UA-AMG section below.  On any hierarchy-build, upload or PCG failure/non-convergence it retries the existing rigid-mode block PCG, so the fallback path is unchanged |
 | `CCX_GPU_AMG_BATCH=n` | `1` | AMG outer PCG iterations queued between host convergence checks (`n=1` checks every iteration; larger batches reduce host syncs but may execute extra iterations/V-cycles after convergence -- did not pay off in laptop tests) |
-| `CCX_GPU_AMG_PROF=1` | off | diagnostic only: print the per-level host build breakdown (aggregation, QR, level-0 assembly, coarse `dinv`/rho/SELL, dense Cholesky) and the driver's build/buffer-write/GPU-power-iteration split to stderr; does not change the solve |
-| `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64) |
+| `CCX_GPU_AMG_AP=0` | on (AMG path) | disable the fused level-0 post-smoother that uses the GPU-built `A*P` operator (see round 5); the V-cycle then makes its second fine-matrix pass as before.  Same iterations and answer either way; for A/B only |
+| `CCX_GPU_AMG_PROF=1` | off | diagnostic only: print the per-level host build breakdown (aggregation, QR, level-0 assembly, `A*P` index, coarse `dinv`/rho/SELL, dense Cholesky) and the driver's build-with-overlapped-upload / remaining-buffer-write / GPU-power-iteration split to stderr; does not change the solve |
+| `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64).  Parsed independently of the C locale since round 5 (before, a Windows build on a decimal-comma machine read `2.5e-7` as `2`; see round 5) |
 | `CCX_GPU_MAXIT=n` | `100000` | iteration cap before the CPU fallback is used |
 | `CCX_GPU_BATCH=n` | `16` | iterations between host convergence checks |
 | `CCX_GPU_FP32=1` | off | float32 matrix values, float64 accumulation/vectors (scalar path) |
@@ -394,16 +395,18 @@ of the existing FP64 block PCG (no change to the fine operator, scaling, toleran
   diagonal inverse: one index per six columns, iterate renormalised every step so the
   growth factor is a guaranteed lower bound on `rho`, at most 20 iterations, early stop
   once `it >= 9` and `|rho - rho_prev| <= 5e-4 rho`, result multiplied by 1.03 safety).
-  Level 0's scaled diagonal is the identity.  Coarse levels are converted from the
-  transient scalar CSR to a scalar SELL-32 layout for coalesced SpMV, then the CSR is
-  freed.
+  Level 0's scaled diagonal is the identity.  Coarse levels are converted from their
+  6x6 block CSR straight to a scalar SELL-32 layout for coalesced SpMV (round 5; before,
+  through a transient scalar CSR), then the block CSR is freed.
 - **Fused V-cycle kernels** (each level runs only 4 kernels, not 7): pre-smooth +
   SpMV (`ak_bspmv_jpre` / `ak_sell_jpre`), residual + restriction in one kernel
   (`ak_restrict_res`, which computes `Q^T (b - A x_pre)` without materialising a
   residual vector), prolong-add (`ak_prol_add`), and post-smooth + SpMV
   (`ak_bspmv_jpost` / `ak_sell_jpost`).  State flow per level: pre writes `x_pre` into
   `dT` and `A x_pre` into `dX`; restrict reads `dX`; prolong-add updates `dT`; post
-  reads `dT` and writes the final `dX`, so no extra buffer or race is needed.
+  reads `dT` and writes the final `dX`, so no extra buffer or race is needed.  Since
+  round 5, level 0 replaces prolong-add + post-smooth by one kernel (`ak_bpost_ap`) that
+  uses `A x_pre = A x0 + (A P) e_c` and never reads the fine matrix (see round 5).
 - **Device-state outer PCG**: `alpha`, `beta`, `r.r`, `p.y`, `r.z` and `b.b` live in an
   8-double device state buffer; `ak_bspmv_dot` fuses `y = A p` with `p.y`, `ak_xr` fuses
   `x += alpha p; r -= alpha y` with `r.r`, and final-reduction kernels compute `alpha`,
@@ -458,10 +461,9 @@ up-front batched reductions change the last digit).  Level sizes at k20:
   cycle), so degree 1 is the better time choice here.  The simple greedy aggregation
   already matched/beat pyamg default UA's 60/62 k4/k6 iteration counts in the prototype
   (46/45), so no strength-of-connection filtering was added yet.
-- **Host setup remaining** (see the profiler breakdown in the round-4 section): at k20
-  coarse `rho` iteration + SELL conversion (~305 ms of 528 ms on busy cfd-1) and the
-  level-0 Galerkin assembly (~172-182 ms) dominate; the coarse `rho` power iteration on
-  level 1 alone is ~190 ms (20 iterations over 10.36 M scalar nnz).
+- **Host setup**: addressed in rounds 4 and 5 (block-CSR coarse levels, Cholesky
+  inverse rewrite, upload overlapped with the build).  What is left is listed at the end
+  of the round-5 section.
 - **Small patch decks**: with fewer than 2 active nodes the level-0 local QR has no
   rows and the hierarchy build deliberately fails, falling back to the rigid-mode block
   PCG (e01/e04/e06 patch decks -> 16 iterations, exact same answer).
@@ -593,6 +595,123 @@ Notes:
   implementation's rounding, and falls back cleanly when VRAM/GPU resources are
   unavailable.
 
+## Round 5 (2026-12-18): one fine-matrix pass less per iteration, setup, locale bug
+
+Accuracy gates unchanged and re-checked: FP64, tolerance `1e-8`, identical iteration
+counts and residuals to round 4 on every rung and host, closed-form bar error
+`1.7486884873144747e-07 / 1.4988758471159481e-07 / 1.7486884873144747e-07` (k4/k10/k20)
+on every `.dat`, 15-deck sweep 14 OK / 1 SKIP with the same GPU iteration counts.
+AMG stays opt-in (`CCX_GPU_AMG=1`); the default path is untouched.
+
+### What the time was (AR-LM2 laptop, RTX 3050 6 GB, k20, `CCX_PROFILE=1`, before this round)
+
+| phase | s |
+|---|---:|
+| input read (`readinput`) | 1.24 |
+| `mastruct` (matrix structure) | 2.62 |
+| `mafillsmmain` (stiffness assembly) | 1.20 |
+| GPU solver call: OpenCL init 0.31, block build 0.49, AMG host build 0.28, uploads 0.31, **AMG-PCG solve 4.08** (81 iterations, ~50 ms each) | 5.64 |
+| results + frd write | 0.43 |
+| not instrumented (MPC decascading, rhs, .dat write, frees) | ~1.8 |
+| **total** | **13.2** |
+
+Per PCG iteration the fine matrix (19.8 M block slots x 76 B = 1.5 GB at k20, ~90 % of
+the bytes) was read **three** times: CG `A p`, pre-smoother `A x0`, post-smoother `A x_pre`.
+
+### Changes
+
+| change | detail | measured |
+|---|---|---|
+| **Fused level-0 post-smoother with `A*P`** (`ak_bpost_ap`, default on the AMG path) | `x_pre = x0 + P e_c`, so `A x_pre = A x0 + (A P) e_c`; `A x0` is already in `dX` from the pre-smoother.  `A P` has one 3x6 block per (fine node, neighbouring aggregate) -- 6.3 real blocks per node at k20, stored node-sliced SELL-32 with 18 value planes + 1 index (148 B/slot, 20.8 % padding, 386 MB at k20, 52 MB at k10) vs 57 slots x 76 B = 4.3 kB/node for the fine matrix.  One kernel does prolong-add + post-smooth.  Exact in exact arithmetic (same operator, so PCG stays SPD); only rounding differs. | **solve -16 % (k4), -19 % (k10), -21 % (k20)** on the laptop (4.08 -> 3.23 s); same iterations 48/59/81 |
+| **`A*P` built on the GPU** (`ak_ap_build`) | Host only builds the index (distinct neighbour aggregates per node, first-appearance order; `ap_build_index`, two parallel adjacency scans, 27 ms at k20); values are summed on the device from the fine block matrix and `Q`, which are already there.  A first version built the values on the host inside `amg_assemble`: level-0 assembly 155 -> 366 ms plus a 386 MB upload -- rejected. | host index 27 ms + device build inside `buf_writes+ap` (65-130 ms at k20) |
+| **Coarse levels straight from 6x6 block CSR** | `amg_assemble` writes each coarse block row directly into the final block CSR (count pass + fill pass, no per-row scratch copies, no scalar CSR); `amg_make_dinv_block` and `build_sell32_block` read the block CSR; coarse block CSR freed after its SELL is built. | laptop k20 host build **588 -> 295 ms** (level-0 assembly 323 -> 155, coarse rho+SELL 177 -> 88) |
+| **Dense coarse inverse** | `amg_chol_inv`: row-major left-looking Cholesky, `X = L^-1` by forward substitution, `A^-1 = X^T X` in parallel (was n column solves). | k20 19.6 -> 5.1 ms |
+| **Fine-matrix upload overlapped with the AMG host build** | The 1.5 GB block matrix + rhs are uploaded by a helper pthread (blocking writes) while the main thread builds the hierarchy (which makes no OpenCL call); joined before the level uploads.  Enqueuing non-blocking writes before the build did **not** overlap on NVIDIA: with pageable host memory the enqueue itself took the whole transfer (275-292 ms). | laptop k20 build + uploads **0.70-0.77 -> 0.56-0.64 s**; the build runs ~20-30 % slower while the copy shares memory bandwidth, the transfer is hidden |
+| Non-blocking AMG level uploads | `amg_write` is non-blocking; host arrays stay alive until the `clFinish` after the upload loop (or the one now at `amg_cleanup`); the only stack-buffer write (`d_state` init) is blocking. | -- |
+| **Locale-independent `CCX_GPU_TOL` / `CCX_GPU_ETA`** | see the locale finding below | wrong-answer bug fixed |
+
+Rejected in this round:
+
+- **Fewer power iterations for `rho`** (coarse `maxit` 20 -> 8 with an earlier stop, GPU
+  level-0 `powit` 10 -> 6): `rho` falls (level 1 2.06 -> 1.82, level 2 1.89 -> 1.69), the
+  smoother over-relaxes, iterations 48 -> 53 (k4), 59 -> 73 (k10, solve 399 -> 484 ms).
+  Costs far more than the ~15-20 ms of setup it saves.
+- **Smoother damping** (`omega` scale, level 0 / coarse): k10 0.6x 61, 0.75x 57, 0.9x 56,
+  1.0x 59 iterations, **1.1x breaks down** (preconditioner no longer SPD -> fallback to
+  block PCG); coarse 0.75x 58, 1.25x 62; k4 1.0x/0.85x/0.75x = 48/51/54; k20 81/79/80.
+  +-5 % with no consistent sign, so `omega` is unchanged.  The current `omega` sits
+  ~10 % below the breakdown edge (power iteration under-estimates `rho`; the 1.02/1.03
+  safety factors are what keep it SPD), which is a reason **not** to shorten the
+  `rho` estimate.
+
+### Measured after the round (`CCX_GPU_AMG=1`, `OMP_NUM_THREADS=4`; `host_setup / upload+setup / solve` in ms)
+
+| host / GPU | rung | round 4 binary (`7c5fb8c`) | round 5 | solve |
+|---|---|---|---|---:|
+| AR-LM2 laptop, RTX 3050 6 GB (Windows; back-to-back pair) | k4 | 20.8 / 4.4 / 41.2 | 11.4 / 3.9 / 35.9 | -13 % |
+| | k10 | 72.8 / 47.8 / 402.6 | 62.7 / 25.9 / 339.9 | -16 % |
+| | k20 | 435 / 341 / 4087 | 490 / 127 / 3241 | **-21 %** |
+| cfd-1, RTX 3060 (Linux, CPU load 12 from STAR-CCM+) | k4 | 36.2 / 6.3 / 22.1 | 8.6 / 4.1 / 22.1 | 0 % |
+| | k10 | 72.6 / 71.2 / 168.9 | 140.7 / 19.7 / 137.6 | -19 % |
+| | k20 | 326 / 168 / 1572 | 337 / 65 / 1247 | **-21 %** |
+| ar-w04, RX 7700 XT gfx1101 (Windows; llama-server + NX open) | k4 | 14.4 / 3.5 / 43.2 | 7.3 / 7.2 / 36.4 | -16 % |
+| | k10 | 50.5 / 20.1 / 152.3 | 35.0 / 15.0 / 128.4 | -16 % |
+| ar-w01, RTX 5070 (Windows) | k4 | 5.1 / 2.0 / 16.6 | 6.0 / 1.8 / 14.4 | -13 % |
+| | k10 | 24.8 / 15.1 / 83.4 | 32.4 / 7.1 / 69.0 | -17 % |
+| | k20 | 172 / 99 / 724 | 220 / 37 / 577 | -20 % |
+
+(`upload+setup` now only holds what is left after the overlapped fine upload: AMG level
+uploads + the `A*P` device build; `host_setup` includes the overlap.  Host columns move
+with co-tenant load, the solve column does not.)  Every `.dat` from these runs passes
+the closed-form check at the print floor; `CCX_GPU_AMG_AP=0` reproduces the unfused
+path (48/59 iterations, same answer).  Fleet runs were kept to k4/k10 on the AMD host
+because its GPU was shared with an LLM server and an NX session.
+
+### Locale finding: MinGW-UCRT builds run with a decimal comma (affects more than the solver)
+
+On Windows builds made with the MinGW-w64 **UCRT** toolchain, `libgfortran` (no
+`uselocale` there) wraps every formatted Fortran write in
+`old = setlocale(LC_NUMERIC, NULL); setlocale(LC_NUMERIC, "C"); ... setlocale(LC_NUMERIC, old)`.
+Under UCRT the saved pointer is freed by the middle call, so the restore gets garbage
+the first time and `""` afterwards (seen with gdb on `setlocale`, called from
+`_gfortrani_data_transfer_init_worker` / `st_write_done_worker` under `openfile_`).
+`""` is the user default locale, so after the first Fortran write every C-side
+`printf`/`strtod`/`atof` in the process uses the machine's decimal separator -- a comma
+on pt-BR machines (this laptop, ar-w04, ar-w05; ar-w01's account is en-US and is not
+affected).  Consequences measured on this laptop:
+
+1. **`CCX_GPU_TOL=2.5e-7` was read as `2`**: block PCG stopped after 16 iterations with
+   a **92 % field error**, AMG after 5 with 3.5 %, `error condition = 0`, no warning.
+   Fixed in `gpu_solver.c` (`ccx_env_double`, locale-independent); `1e-8`-style values
+   without a decimal point were never affected.
+2. **`.frd` files are written with decimal commas** (`frd.c` uses `fprintf`), also on
+   the CPU path (`CCX_NO_GPU=1`) -- not readable by CGX/ParaView/scripts.  **Not fixed
+   here.**
+3. **Decks with numbers the fast parser hands to `strtod`** (e.g. `1.3010426069826E-18`,
+   `4.9577179238239E-14`, typical gmsh round-off coordinates) are rejected with
+   `*ERROR reading *NODE`.  This is the "MinGW parser quirk" noted earlier: it is this
+   locale bug, not the comma-space formatting.  m6c / m6p / n03 fail on pt-BR machines
+   for this reason (they were run on ar-w01 for this round).  **Not fixed here.**
+
+Linux builds are not affected (libgfortran uses `uselocale` there).
+
+### Still open (ordered by expected value)
+
+- **Iteration count** (81 at k20 vs 48 at k4: unsmoothed aggregation is not
+  h-independent).  Cheapest next try: a W- or K-cycle on the coarse levels only (level 1
+  is ~8 % of the fine bytes, so cycling it twice costs little); then smoothed
+  aggregation on level 0 if the coarse cycle is not the weak part.
+- **Level-0 `rho` by Lanczos** instead of 10 power iterations (160 ms of the 3.2 s k20
+  solve on the laptop, ~65 ms on cfd-1): a sharper estimate in fewer SpMVs, but it must
+  stay an upper bound given the breakdown margin above.
+- **Pinned host memory** for the block matrix (`CL_MEM_ALLOC_HOST_PTR`) would make the
+  upload a true DMA instead of a helper-thread copy.
+- **Default-on decision** for `CCX_GPU_AMG` (needs multi-step / contact / MPC-heavy
+  decks, see above).
+- Outside the solver, at k20 the CalculiX host path is now the larger part of the wall
+  time (input 1.2 s, `mastruct` 2.6 s, assembly 1.2 s, ~1.8 s uninstrumented on the
+  laptop) -- and the Windows locale bug above.
+
 ## Optimization study (round 3, 2026-12-18): repeated calls, loads, loops and waits
 
 Code audit of `src/gpu_solver.c` + host-side builder, measured without changing
@@ -662,7 +781,9 @@ Candidate further work (not implemented):
   scalar path.
 - Block path requires mechanical 3-dof node numbering; other dof layouts use the scalar
   SELL-32 path.
-- Windows decks containing sub-1e-12 noisy node coordinates written with a blank after
-  the comma (`184, 0.0, 6.9e-18, ...`) are rejected by the MinGW gfortran-16 build
-  during *input parsing* (a compiler/parser quirk, unrelated to the solver; the same
-  deck parses on Linux).
+- MinGW-UCRT Windows builds on decimal-comma machines: `libgfortran` leaves
+  `LC_NUMERIC` at the user locale after the first Fortran write, so `.frd` output has
+  decimal commas and decks whose numbers reach `strtod` (e.g. `6.9e-18` round-off
+  coordinates) are rejected during input parsing.  Unrelated to the solver, not fixed
+  yet; the solver's own environment variables are parsed locale-independently since
+  round 5.  See the round-5 locale finding.
