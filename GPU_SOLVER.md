@@ -9,7 +9,7 @@ the CPU fallback.  The design follows the AeroRiver GPU CFD solver (`gpucfd`, en
 | Plain OpenCL 1.2, runtime loaded, one code path for AMD and NVIDIA | `OpenCL.dll` / `libOpenCL.so.1` resolved at runtime with `LoadLibrary`/`dlopen`; kernels embedded as a source string and JIT-compiled on the device; no build-time OpenCL dependency |
 | Symmetric diagonal scaling of the operator | `A_scaled = D A D`, `D = diag(1/sqrt(abs(a_ii)))` (identical to the legacy scaling) |
 | Block / sliced ELL storage with coalesced warp reads | Default: **3x3 node-block SELL-32 (BSR)** -- one slot per FE node pair, dense 3x3 block stored in nine planes so every warp load is a contiguous 32-lane read; built directly from CalculiX's column storage (no eq-CSR in host memory); fallback: scalar SELL-32 (`CCX_GPU_BLOCK=0`, or non-mechanical equation sets) |
-| Fused memory passes, all scalars on the device, host sync only every N iterations | `k_bpap64` (block SpMV + p.y in one pass), `k_xr` (x/r update + r.r + max|r|), scalar state in an 8-double device array, read back every `CCX_GPU_BATCH` (16) iterations; non-blocking uploads |
+| Fused memory passes, all scalars on the device, host sync only every N iterations | `k_bpap64` (block SpMV + p.y in one pass), `k_xr` (x/r update + r.r), scalar state in a 5-double device array, read back every `CCX_GPU_BATCH` (16) iterations; non-blocking uploads; all kernel arguments set once per solve (not inside the CG loop) |
 | Measured, not assumed, precision policy | Default **float64** matrix values and vectors.  `CCX_GPU_FP32=1` (scalar layout only) gives float32 matrix values with float64 unknowns/residual; its measured error on FEM stiffness matrices is reported below and is why float64 is the default |
 | Fallback rather than a silent wrong answer | No OpenCL device / fp64 missing / kernel build failure / allocation failure / non-convergence or breakdown -> OpenMP CSR CG fallback |
 
@@ -64,9 +64,17 @@ timings are clean, the host-side assembly is slower than on an idle box.
 | k=12 | 234,959 (78,481) | 4,186,701 (4,437,632, 5.7 %) | 1664 | 93 | 2071 | 283 | 4.21 | 1.75e-7 |
 | k=20 | 1,035,759 (345,681) | 19,116,621 (19,799,168, 3.4 %) | 2768 | 142-586 | 15170-15500 | 280-287 | 23.1-24.6 | 1.75e-7 |
 
-Host setup (block layout build + one-time OpenCL JIT) is 1.44 s at k=20 and 0.47 s
-at k=10 with `OMP_NUM_THREADS=4` on the busy host; the direct builder (below) removed
-the 1.5 s eq-CSR build and ~2 GB of host arrays.
+Host setup (block layout build + one-time OpenCL JIT) was 1.44 s at k=20 with
+`OMP_NUM_THREADS=4` on the busy host before the round-3 builder audit; the final
+measured setup is **0.78 s** at k=20 (`ocl_init` 0.17 s, `node_map` 4 ms, block build
+0.60 s) with upload 0.15 s, solve 15.30 s and total wall **22.48 s** (closed-form error
+unchanged).  The direct builder removed the 1.5 s eq-CSR build and ~2 GB of host arrays;
+the round-3 parallel rewrite cut the remaining block build further (see below).
+Fleet timings are shared: the cfd-1 host was busy with STAR-CCM+ and ar-w04's GPU was
+later used by a co-tenant process, so absolute wall times move by 5-10 % between runs.
+The layout builder itself was A/B measured on the idle-CPU AR-LM2 laptop (same 4
+threads, same deck, no GPU contention): k=20 block build 853 ms before this round ->
+696-718 ms after; k=10 70 ms.
 
 **Scalar SELL-32 path (`CCX_GPU_BLOCK=0`, the previous version) for comparison, same card:**
 
@@ -180,6 +188,25 @@ bytes per iteration, iterations, bandwidth efficiency, and setup.
 | Padded block slots | 3.4 % at k=20, 6.7 % at k=10, 11.2 % at k=6 | accepted |
 | Assembly AMG (node-block UA K-cycle; smoothed aggregation + rigid modes; SSOR; ILU(0); Chebyshev) | on the k=4 dump: diagonal CG 564 iters; pyamg SA+rigid+GS 144; own SA V-cycle 269; UA K-cycle stalled at relres 2e-3/300; SSOR 935; ILU(0) >3000; Chebyshev 71-155 iters at equal SpMV count | not used: V-cycle costs 3-5 SpMV-equivalents, and the elasticity spectrum (25 % of modes below lambda=0.8 of 5.7) defeats the cheap aggregation variants |
 
+## Optimization study (round 3, 2026-12-18): repeated calls, loads, loops and waits
+
+Code audit of `src/gpu_solver.c` + host-side builder, measured without changing
+accuracy (float64, tolerance `1e-8`, closed-form error stays at the 7-digit print floor
+on every card and test deck).
+
+| change | why it was wasteful | result |
+|---|---|---|
+| **Kernel arguments hoisted out of the CG loop** (both scalar and block solvers) | `clSetKernelArg` was called ~40 times per CG iteration (~110,000 API calls at k=20); arguments never change during a solve | all args set once per solve; per-iteration loop is 5 `clEnqueueNDRangeKernel` calls only |
+| **Removed the unused `max\|r\|` reduction** (`pram` buffer, shared `sb[]`, `fmax` tree, `k_fin_rr` duplicate write) | the GPU stopping rule uses only `r.r` (`||r||/||b||`); the max reduction was leftover from the CPU rule, computed every iteration for nothing | `k_xr`/`k_fin_rr` each reduce one value instead of two; `d_pram` buffer removed; state shrunk 8 -> 5 doubles (`OCL_STATE_N`) |
+| **Removed a redundant `clFinish`** before the final blocking readback (both solvers) | a blocking read on the in-order queue already joins all prior commands | one less full device wait |
+| **Scalar path uploads non-blocking** (`CL_FALSE`) | scalar path issued 4 blocking `clEnqueueWriteBuffer` calls, each a device wait | 1 ordered stream, same lifetime contract as the block path |
+| **Host scaling pass merged; `x_scaled` allocated lazily; GPU init skipped for zero RHS** | three OpenMP passes over `neq` (d_scale, b_scaled+mean, bnorm2) -> one; `x_scaled` (8 MB at k=20) was allocated and zeroed even when the block path returns directly into `b`; `ocl_init` (~0.2 s) ran before the zero-load early return | one pass over equations; block path never allocates `x_scaled`; zero-RHS step does not initialise OpenCL |
+| **Block builder parallelised and de-duplicated** | old builder read `au`/`irow` three times (count pass, store pass, fill pass), built full `nbr` + `rev` (150 MB int arrays) serially around the parallel fill, and did random `rev` writes for lower edges that the fill never reads | one adjacency scan into per-thread growable buffers (single memcpy per thread), parallel prefix sums, parallel lower-neighbour counting/scatter straight into `nbi`, 16-bit `rev_up` for upper edges only, transposed slot offsets precomputed per node (`toff`) instead of per matrix entry; deterministic neighbour order independent of thread count. AR-LM2 k=20 block build **853 -> 696-718 ms**, k=10 **70 ms**; peak host arrays ~150 MB smaller; cfd-1 final setup **0.78 s** at k=20 (was 1.44 s) |
+| **Zero-sentinel node map** (`node_eq` stores eq+1, `eq_node` node+1, `eq_dir` 0..2) | `make_node_map` initialised two ~1M-element arrays to -1 before filling them | relies on the already-zeroed `NNEW` allocations; arrays written once; block-monotonicity of equation numbers checked explicitly (fallback to CSR path if not) |
+| **Padded-4 vector layout** (32-byte aligned node triplets + 1 pad double) | hypothesis: aligned gather reads 1 sector instead of 1.5 | k=10 solve 2707 vs 2592 ms (**+4.4 %** on RTX 3050, same conditions); extra vector traffic outweighs gather sector savings | **rejected** (kept 3-double stride; `VEC_STRIDE` parameter remains) |
+| **3x3 block-Jacobi preconditioner** | diagonal scaling leaves nodal coupling; diagonal blocks are already available | k=4 dump CG 564 iters vs block-Jacobi PCG 562; k=6 829 vs 825 (~0.5 %): the 3x3 diagonal blocks are already nearly diagonal | **rejected** |
+| **On-disk OpenCL binary cache** | `ocl_init` recompiles kernels every process | measured breakdown on Windows/NVIDIA laptop: platform+device enum **120.5 ms**, context+queue **78.4 ms**, source build **7.8 ms**, kernel creation 0.7 ms; cache hit saves only ~8 ms | **rejected** (removed; complexity not justified) |
+
 Candidate further work (not implemented):
 
 - A VRAM gate: when the card's free VRAM (e.g. shared with a co-tenant LLM) cannot hold
@@ -209,9 +236,9 @@ Candidate further work (not implemented):
 
 ## Files
 
-- `src/gpu_solver.c` -- the whole solver (OpenCL loader, kernels, direct 3x3 block-SELL
-  builder from `ad/au/icol/irow`, CSR-based block builder and scalar SELL-32 builder as
-  fallbacks, block solver, scalar solver, OpenMP CSR CG fallback).
+- `src/gpu_solver.c` -- the whole solver (OpenCL loader, kernels, parallel direct 3x3
+  block-SELL builder from `ad/au/icol/irow`, scalar SELL-32 builder and OpenMP CSR CG
+  as fallbacks, block solver, scalar solver).
 - `src/preiter.c`, `src/linstatic.c`, `src/nonlingeo.c`, `src/electromagnetics.c`,
   `src/CalculiX.h` -- pass `nactdof, nk, mt` through `preiter` to the solver
   (electromagnetics passes NULL/0/0 -> scalar or CPU path).
