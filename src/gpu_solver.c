@@ -122,6 +122,9 @@ static void *ocl_get_sym(void *lib, const char *name) {
 
 #define WG_SIZE 256
 #define SELL_CS 32
+#ifndef BLOCK_CS
+#define BLOCK_CS 32   /* slice height of the 3x3 node-block SELL layout (kernel BCS) */
+#endif
 #define OCL_STATE_N 8
 
 /* device-side scalar state layout (double[8]) */
@@ -259,9 +262,12 @@ static const char *ocl_kernel_src =
 "  }\n"
 "}\n"
 "\n"
-"/* 3x3 node-block SELL-32 SpMV: row i = FE node i, three components AoS at 3*node+d. */\n"
-"/* The nine entries of a block live in nine planes vb[t*tot + slot] (t = rowdof*3+coldof)*/\n"
-"/* so every warp load is a contiguous 32-lane read; neighbour node at nbi[slot].      */\n"
+"/* 3x3 node-block SELL SpMV: row i = FE node i, three components AoS at 3*node+d.     */\n"
+"/* The nine entries of a block live in nine planes vb[t*tot + slot] (t = rowdof*3+    */\n"
+"/* coldof) so every warp load is a contiguous BCS-lane read; neighbour node at nbi[slot].*/\n"
+"#ifndef BCS\n"
+"#define BCS 32\n"
+"#endif\n"
 "__kernel void k_bpap64(int nk, int tot, __global const int * restrict so, __global const int * restrict sw,\n"
 "                       __global const int * restrict nbi, __global const double * restrict vb,\n"
 "                       __global const double * restrict p, __global double * restrict y,\n"
@@ -270,12 +276,12 @@ static const char *ocl_kernel_src =
 "  int i = get_global_id(0), l = get_local_id(0);\n"
 "  double t = 0.0;\n"
 "  if (i < nk) {\n"
-"    int s = i >> 5, lane = i & 31;\n"
+"    int s = i / BCS, lane = i - s * BCS;\n"
 "    int w = sw[s], base = so[s] + lane;\n"
 "    double y0 = 0.0, y1 = 0.0, y2 = 0.0;\n"
 "    #pragma unroll 4\n"
 "    for (int j = 0; j < w; j++) {\n"
-"      int slot = base + (j << 5);\n"
+"      int slot = base + j * BCS;\n"
 "      int q = 3 * nbi[slot];\n"
 "      double x0 = p[q], x1 = p[q + 1], x2 = p[q + 2];\n"
 "      y0 += vb[slot] * x0 + vb[tot + slot] * x1 + vb[2 * tot + slot] * x2;\n"
@@ -427,7 +433,11 @@ static int ocl_init(void) {
   if (!g_ocl.q || err != CL_SUCCESS) return 0;
   g_ocl.prog = g_ocl.p_clCreateProgramWithSource(g_ocl.ctx, 1, &ocl_kernel_src, NULL, &err);
   if (!g_ocl.prog || err != CL_SUCCESS) return 0;
-  err = g_ocl.p_clBuildProgram(g_ocl.prog, 1, &best, "", NULL, NULL);
+  {
+    char build_opts[64];
+    snprintf(build_opts, sizeof(build_opts), "-DBCS=%d", BLOCK_CS);
+    err = g_ocl.p_clBuildProgram(g_ocl.prog, 1, &best, build_opts, NULL, NULL);
+  }
   if (err != CL_SUCCESS) {
     char log[8192];
     size_t len = 0;
@@ -792,7 +802,7 @@ static int make_node_map(const ITG *nactdof, ITG nk, ITG mt, ITG neq,
 static int build_block_sell32(int nk, int nfull, const int *row_ptr, const int *col_idx,
                               const double *val64, const int *eq_node, const int *eq_dir,
                               const int *node_eq, BlockSell *B, int nthreads) {
-  int ns = (nk + SELL_CS - 1) / SELL_CS;
+  int ns = (nk + BLOCK_CS - 1) / BLOCK_CS;
   int *sw = (int *)calloc((size_t)ns, sizeof(int));
   int *so = (int *)malloc((size_t)ns * sizeof(int));
   int *deg = (int *)calloc((size_t)nk, sizeof(int));
@@ -859,11 +869,11 @@ static int build_block_sell32(int nk, int nfull, const int *row_ptr, const int *
      from 6.7 % to 0.1 % at k=10 but cost 3 % in solve time because consecutive lanes no
      longer touch nearby nodes, so the neighbour gathers lost their cache locality. */
   for (int i = 0; i < nk; i++) {
-    int s = i >> 5, len = deg[i] + 1;
+    int s = i / BLOCK_CS, len = deg[i] + 1;
     if (len > sw[s]) sw[s] = len;
   }
   long long totll = 0;
-  for (int s = 0; s < ns; s++) { so[s] = (int)totll; totll += (long long)sw[s] * SELL_CS; }
+  for (int s = 0; s < ns; s++) { so[s] = (int)totll; totll += (long long)sw[s] * BLOCK_CS; }
   if (totll > 2147480000LL / 9) { free(nbr_off); free(nbr); free(sw); free(so); free(deg); free(stamp); free(loc); return 0; }
   int tot = (int)totll;
   int *nbi = (int *)calloc((size_t)tot, sizeof(int));
@@ -873,7 +883,8 @@ static int build_block_sell32(int nk, int nfull, const int *row_ptr, const int *
     free(nbi); free(v); return 0;
   }
   memset(stamp, 0, (size_t)nthreads * (size_t)nk * sizeof(int));
-  /* Pass C: fill the 3x3 blocks */
+  /* Pass C: fill the 3x3 blocks in the slice-local layout
+     v[9*so[sl] + j*(9*BCS) + t*BCS + lane], t = rowdof*3 + coldof                */
   #pragma omp parallel num_threads(nthreads)
   {
     int tid = omp_get_thread_num();
@@ -882,16 +893,17 @@ static int build_block_sell32(int nk, int nfull, const int *row_ptr, const int *
     int gen = 0;
     #pragma omp for schedule(static)
     for (int i = 0; i < nk; i++) {
-      int sl = i >> 5, lane = i & 31, base = so[sl] + lane;
+      int sl = i / BLOCK_CS, lane = i - sl * BLOCK_CS;
+      int so_s = so[sl], base = so_s + lane;
       gen++;
       /* local slots: 0 = diagonal, 1..deg = neighbours in stored order */
       st[i] = gen; lc[i] = 0;
       int *nb_i = nbr + nbr_off[i];
       for (int t = 0; t < deg[i]; t++) { st[nb_i[t]] = gen; lc[nb_i[t]] = t + 1; }
       /* neighbour ids: slot 0 is the diagonal block; nbi of padded slots stays 0 (value 0) */
-      for (int t = 0; t < deg[i]; t++) nbi[base + ((t + 1) << 5)] = nb_i[t];
+      for (int t = 0; t < deg[i]; t++) nbi[base + (t + 1) * BLOCK_CS] = nb_i[t];
       nbi[base] = i;
-      /* diagonal block: identity on inactive dofs */
+      /* diagonal block: identity on inactive dofs (nine planes v[t*tot + slot]) */
       for (int d = 0; d < 3; d++) {
         if (node_eq[3 * i + d] < 0) v[(size_t)(d * 3 + d) * (size_t)tot + (size_t)base] = 1.0;
       }
@@ -903,7 +915,7 @@ static int build_block_sell32(int nk, int nfull, const int *row_ptr, const int *
           int c = col_idx[k];
           int j = eq_node[c];
           int bit = lc[j];
-          size_t slot = (size_t)(base + (bit << 5));
+          size_t slot = (size_t)(base + bit * BLOCK_CS);
           v[(size_t)(d * 3 + eq_dir[c]) * (size_t)tot + slot] = val64[k];
         }
       }
@@ -911,6 +923,201 @@ static int build_block_sell32(int nk, int nfull, const int *row_ptr, const int *
   }
   long long nbll = (long long)nk + nb_nbr; /* diagonal blocks + neighbour blocks */
   free(nbr_off); free(nbr); free(deg); free(stamp); free(loc);
+  B->ns = ns; B->tot = tot; B->nb = (int)nbll; B->nk = nk; B->nfull = nfull;
+  B->so = so; B->sw = sw; B->nbi = nbi; B->v = v;
+  return 1;
+}
+
+/* Direct block-SELL builder from CalculiX's column storage (ad, au, icol, irow).
+   Skips the eq-CSR entirely (saves ~2 GB of host arrays and ~1 s at k=20).
+   Runs only when the quota of CalculiX storage holds: au entries have row equation >=
+   column equation and equation numbering is monotone in node index (guaranteed by
+   mastruct); otherwise it returns 0 and the caller goes through the CSR path.
+
+   Layout of the node graph:
+     up list of node i  = neighbours j > i, discovered in the columns of i (deduped);
+     full neighbour list of node i = [up neighbours | lower neighbours appended in
+     ascending lower-node order]; rev[] gives, for every neighbour-list position of i,
+     the position of i in that neighbour's list (needed for the transposed 3x3 block). */
+static int build_block_direct(const double *ad, const double *au, const ITG *icol, const ITG *irow,
+                              ITG neq, ITG nzs, const int *eq_node, const int *eq_dir,
+                              const int *node_eq, int nk, int nfull,
+                              const double *d_scale, BlockSell *B, int nthreads) {
+  (void)neq;
+  int ns = (nk + BLOCK_CS - 1) / BLOCK_CS;
+  ITG *col_off = (ITG *)malloc((size_t)(neq + 1) * sizeof(ITG));
+  int *updeg = (int *)calloc((size_t)nk, sizeof(int));
+  int *stamp = (int *)calloc((size_t)nthreads * (size_t)nk, sizeof(int));
+  if (!col_off || !updeg || !stamp) {
+    free(col_off); free(updeg); free(stamp); return 0;
+  }
+  col_off[0] = 0;
+  for (ITG c = 0; c < neq; c++) col_off[c + 1] = col_off[c] + icol[c];
+  if (col_off[neq] != nzs) { free(col_off); free(updeg); free(stamp); return 0; }
+  int bad = 0;
+  /* Pass A1: count up-neighbours per node */
+  #pragma omp parallel num_threads(nthreads)
+  {
+    int tid = omp_get_thread_num();
+    int *st = stamp + (size_t)tid * (size_t)nk;
+    int gen = 0;
+    #pragma omp for schedule(static)
+    for (int i = 0; i < nk; i++) {
+      int cnt = 0;
+      gen++;
+      for (int d = 0; d < 3; d++) {
+        int e = node_eq[3 * i + d];
+        if (e < 0) continue;
+        for (ITG k = col_off[e]; k < col_off[e + 1]; k++) {
+          ITG r = irow[k] - 1;
+          if (r < e) { bad = 1; continue; }
+          int nr = eq_node[r];
+          if (nr == i || st[nr] == gen) continue;
+          st[nr] = gen; cnt++;
+        }
+      }
+      updeg[i] = cnt;
+    }
+  }
+  if (bad) { free(col_off); free(updeg); free(stamp); return 0; }
+  int *up_off = (int *)malloc((size_t)(nk + 1) * sizeof(int));
+  if (!up_off) { free(col_off); free(updeg); free(stamp); return 0; }
+  up_off[0] = 0;
+  for (int i = 0; i < nk; i++) up_off[i + 1] = up_off[i] + updeg[i];
+  int nup = up_off[nk];
+  int *up_nbr = (int *)malloc((size_t)(nup > 0 ? nup : 1) * sizeof(int));
+  int *deg = (int *)calloc((size_t)nk, sizeof(int));
+  if (!up_nbr || !deg) { free(up_nbr); free(deg); free(up_off); free(col_off); free(updeg); free(stamp); return 0; }
+  memset(stamp, 0, (size_t)nthreads * (size_t)nk * sizeof(int));
+  /* Pass A2: store up-neighbour lists */
+  #pragma omp parallel num_threads(nthreads)
+  {
+    int tid = omp_get_thread_num();
+    int *st = stamp + (size_t)tid * (size_t)nk;
+    int gen = 0;
+    #pragma omp for schedule(static)
+    for (int i = 0; i < nk; i++) {
+      int cnt = 0;
+      gen++;
+      int *dst = up_nbr + up_off[i];
+      for (int d = 0; d < 3; d++) {
+        int e = node_eq[3 * i + d];
+        if (e < 0) continue;
+        for (ITG k = col_off[e]; k < col_off[e + 1]; k++) {
+          ITG r = irow[k] - 1;
+          if (r < e) continue;
+          int nr = eq_node[r];
+          if (nr == i || st[nr] == gen) continue;
+          st[nr] = gen; dst[cnt++] = nr;
+        }
+      }
+    }
+  }
+  free(stamp);
+  /* symmetric merge: full neighbour list [up | lower] and reverse position map */
+  int *nbr_off = (int *)malloc((size_t)(nk + 1) * sizeof(int));
+  int *cursor = (int *)malloc((size_t)nk * sizeof(int));
+  if (!nbr_off || !cursor) {
+    free(cursor); free(nbr_off); free(up_nbr); free(deg); free(up_off); free(col_off); free(updeg); return 0;
+  }
+  for (int e = 0; e < nup; e++) deg[up_nbr[e]]++; /* lower counts */
+  for (int i = 0; i < nk; i++) deg[i] += updeg[i];
+  nbr_off[0] = 0;
+  for (int i = 0; i < nk; i++) nbr_off[i + 1] = nbr_off[i] + deg[i];
+  long long nedgell = nbr_off[nk];
+  int *nbr = (int *)malloc((size_t)(nedgell > 0 ? nedgell : 1) * sizeof(int));
+  int *rev = (int *)malloc((size_t)(nedgell > 0 ? nedgell : 1) * sizeof(int));
+  if (!nbr || !rev) {
+    free(nbr); free(rev); free(cursor); free(nbr_off); free(up_nbr); free(deg); free(up_off); free(col_off); free(updeg);
+    return 0;
+  }
+  for (int i = 0; i < nk; i++) {
+    memcpy(nbr + nbr_off[i], up_nbr + up_off[i], (size_t)updeg[i] * sizeof(int));
+    cursor[i] = nbr_off[i] + updeg[i];
+  }
+  for (int i = 0; i < nk; i++) {
+    int base = nbr_off[i];
+    for (int t = 0; t < updeg[i]; t++) {
+      int j = nbr[base + t];
+      int pj = cursor[j]++;
+      nbr[pj] = i;
+      rev[base + t] = pj - nbr_off[j];
+      rev[pj] = t;
+    }
+  }
+  free(cursor); free(up_nbr); free(up_off); free(updeg);
+  /* slice widths, offsets and allocations */
+  int *sw = (int *)calloc((size_t)ns, sizeof(int));
+  int *so = (int *)malloc((size_t)ns * sizeof(int));
+  if (!sw || !so) {
+    free(sw); free(so); free(nbr); free(rev); free(deg); free(nbr_off); free(col_off); return 0;
+  }
+  for (int i = 0; i < nk; i++) {
+    int s = i / BLOCK_CS, len = deg[i] + 1;
+    if (len > sw[s]) sw[s] = len;
+  }
+  long long totll = 0;
+  for (int s = 0; s < ns; s++) { so[s] = (int)totll; totll += (long long)sw[s] * BLOCK_CS; }
+  if (totll > 2147480000LL / 9) {
+    free(sw); free(so); free(nbr); free(rev); free(deg); free(nbr_off); free(col_off); return 0;
+  }
+  int tot = (int)totll;
+  int *nbi = (int *)calloc((size_t)tot, sizeof(int));
+  double *v = (double *)calloc((size_t)tot * 9, sizeof(double));
+  int *stamp2 = (int *)calloc((size_t)nthreads * (size_t)nk, sizeof(int));
+  int *loc = (int *)malloc((size_t)nthreads * (size_t)nk * sizeof(int));
+  if (!nbi || !v || !stamp2 || !loc) {
+    free(sw); free(so); free(nbr); free(rev); free(deg); free(nbr_off); free(col_off);
+    free(nbi); free(v); free(stamp2); free(loc); return 0;
+  }
+  long long nbll = (long long)nk + nedgell; /* diagonal blocks + directed neighbour blocks */
+  /* Pass B: fill the 3x3 blocks (see build_block_sell32 for the layout) */
+  #pragma omp parallel num_threads(nthreads)
+  {
+    int tid = omp_get_thread_num();
+    int *st = stamp2 + (size_t)tid * (size_t)nk;
+    int *lc = loc + (size_t)tid * (size_t)nk;
+    int gen = 0;
+    #pragma omp for schedule(static)
+    for (int i = 0; i < nk; i++) {
+      int sl = i / BLOCK_CS, lane = i - sl * BLOCK_CS;
+      int base = so[sl] + lane;
+      gen++;
+      st[i] = gen; lc[i] = 0;
+      int *nbr_i = nbr + nbr_off[i];
+      int di = deg[i];
+      for (int t = 0; t < di; t++) { st[nbr_i[t]] = gen; lc[nbr_i[t]] = t + 1; }
+      for (int t = 0; t < di; t++) nbi[base + (t + 1) * BLOCK_CS] = nbr_i[t];
+      nbi[base] = i;
+      /* diagonal block: identity on inactive dofs (nine planes v[t*tot + slot]) */
+      for (int d = 0; d < 3; d++) {
+        if (node_eq[3 * i + d] < 0) v[(size_t)(d * 3 + d) * (size_t)tot + (size_t)base] = 1.0;
+      }
+      for (int d = 0; d < 3; d++) {
+        int e = node_eq[3 * i + d];
+        if (e < 0) continue;
+        v[(size_t)(d * 3 + d) * (size_t)tot + (size_t)base] = ad[e] * d_scale[e] * d_scale[e];
+        for (ITG k = col_off[e]; k < col_off[e + 1]; k++) {
+          ITG r = irow[k] - 1;
+          if (r < e) continue;
+          double a = au[k] * d_scale[e] * d_scale[r];
+          int nr = eq_node[r];
+          int dr = eq_dir[r];
+          if (nr == i) {
+            v[(size_t)(d * 3 + dr) * (size_t)tot + (size_t)base] = a;
+            if (dr != d) v[(size_t)(dr * 3 + d) * (size_t)tot + (size_t)base] = a;
+          } else {
+            int pi = lc[nr];
+            int pj = rev[nbr_off[i] + pi - 1] + 1;
+            v[(size_t)(d * 3 + dr) * (size_t)tot + (size_t)(base + pi * BLOCK_CS)] = a;
+            size_t base_nr = (size_t)so[nr / BLOCK_CS] + (size_t)(nr % BLOCK_CS);
+            v[(size_t)(dr * 3 + d) * (size_t)tot + base_nr + (size_t)(pj * BLOCK_CS)] = a;
+          }
+        }
+      }
+    }
+  }
+  free(nbr); free(rev); free(deg); free(nbr_off); free(col_off); free(stamp2); free(loc);
   B->ns = ns; B->tot = tot; B->nb = (int)nbll; B->nk = nk; B->nfull = nfull;
   B->so = so; B->sw = sw; B->nbi = nbi; B->v = v;
   return 1;
@@ -1225,14 +1432,11 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   NNEW(b_scaled, double, neq);
   NNEW(x_scaled, double, neq);
 
-  int *row_ptr = NULL, *col_idx = NULL;
-  double *val_f64 = NULL;
-  NNEW(row_ptr, int, neq + 1);
-  NNEW(col_idx, int, nnz_full);
-  NNEW(val_f64, double, nnz_full);
-
-  /* CPU CSR build (also computes the symmetric diagonal scaling d_scale) */
-  build_scaled_full_csr(ad, au, icol, irow, neq, nzs, nthreads, d_scale, row_ptr, col_idx, val_f64);
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (ITG i = 0; i < neq; i++) {
+    double aii = fabs(ad[i]);
+    d_scale[i] = (aii > 0.0) ? (1.0 / sqrt(aii)) : 1.0;
+  }
 
   double qam = 0.0;
   ITG iam = 0;
@@ -1248,17 +1452,11 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   #pragma omp parallel for reduction(+:bnorm2) schedule(static) num_threads(nthreads)
   for (ITG i = 0; i < neq; i++) bnorm2 += b_scaled[i] * b_scaled[i];
 
-  ITG iters_done = 0;
-  double rr_final = 0.0;
-  int gpu_result = 0;
-  double t_csr = ccx_prof_ms();
-
   if (iam == 0) {
     /* zero right-hand side: solution is zero */
     memset(b, 0, (size_t)neq * sizeof(double));
     *niter = 0; *eps = 0.0;
     SFREE(d_scale); SFREE(b_scaled); SFREE(x_scaled);
-    SFREE(row_ptr); SFREE(col_idx); SFREE(val_f64);
     return 0;
   }
 
@@ -1274,9 +1472,18 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   int verbose = (env_verbose && atoi(env_verbose) != 0) ? 1 : 0;
   int gpu_printed = 0;
 
-  /* Primary GPU path: 3x3 node-block (BSR) SELL-32 layout when the equation numbering
-     maps onto FE nodes (mechanical 3-dof nodes); CCX_GPU_BLOCK=0 disables it. */
+  ITG iters_done = 0;
+  double rr_final = 0.0;
+  int gpu_result = 0;
   int block_attempted = 0, block_done = 0;
+  double t_setup_end = 0.0;
+  int *row_ptr = NULL, *col_idx = NULL;
+  double *val_f64 = NULL;
+
+  /* Phase 1: direct 3x3 node-block path, built straight from CalculiX's column storage
+     (no eq-CSR, so ~2 GB less host memory and ~1 s less setup at k=20).
+     Enabled when the equation numbering maps onto mechanical 3-dof nodes; CCX_GPU_BLOCK=0
+     disables it. */
   if (use_gpu && !use_fp32) {
     const char *env_block = getenv("CCX_GPU_BLOCK");
     int allow_block = !(env_block && atoi(env_block) == 0);
@@ -1291,8 +1498,10 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
         BlockSell B;
         memset(&B, 0, sizeof(B));
         double t_up = 0.0, t_solve = 0.0;
-        if (build_block_sell32((int)nk, nfull, row_ptr, col_idx, val_f64, eq_node, eq_dir, node_eq, &B, nthreads)) {
+        if (build_block_direct(ad, au, icol, irow, neq, nzs, eq_node, eq_dir, node_eq,
+                               (int)nk, nfull, d_scale, &B, nthreads)) {
           block_attempted = 1;
+          t_setup_end = ccx_prof_ms();
           #pragma omp parallel for schedule(static) num_threads(nthreads)
           for (ITG e = 0; e < neq; e++) b_full[3 * eq_node[e] + eq_dir[e]] = b_scaled[e];
           if (!gpu_printed) {
@@ -1318,22 +1527,31 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
     }
   }
 
-  if (use_gpu && !block_attempted && !block_done) {
-    SellMatrix S;
-    memset(&S, 0, sizeof(S));
-    double t_setup = 0.0, t_up = 0.0, t_solve = 0.0;
-    if (build_sell32(n, row_ptr, col_idx, val_f64, use_fp32, &S, nthreads)) {
-      if (!gpu_printed) {
-        printf(" Solving the system of equations using the OpenCL GPU %s SELL-32 CG solver (%s)\n",
-               use_fp32 ? "float32-matrix/float64-vector" : "float64", g_ocl.devname);
-        fflush(stdout);
-        gpu_printed = 1;
+  /* Phase 2: scalar SELL-32 / CPU fallback need the full symmetric eq-CSR; build it
+     only when the direct block path was not used or did not finish. */
+  if (!block_done) {
+    NNEW(row_ptr, int, neq + 1);
+    NNEW(col_idx, int, nnz_full);
+    NNEW(val_f64, double, nnz_full);
+    build_scaled_full_csr(ad, au, icol, irow, neq, nzs, nthreads, d_scale, row_ptr, col_idx, val_f64);
+    t_setup_end = ccx_prof_ms();
+    if (use_gpu && !block_attempted) {
+      SellMatrix S;
+      memset(&S, 0, sizeof(S));
+      double t_setup = 0.0, t_up = 0.0, t_solve = 0.0;
+      if (build_sell32(n, row_ptr, col_idx, val_f64, use_fp32, &S, nthreads)) {
+        if (!gpu_printed) {
+          printf(" Solving the system of equations using the OpenCL GPU %s SELL-32 CG solver (%s)\n",
+                 use_fp32 ? "float32-matrix/float64-vector" : "float64", g_ocl.devname);
+          fflush(stdout);
+          gpu_printed = 1;
+        }
+        gpu_result = solve_cg_opencl(n, nnz_full, &S, use_fp32,
+                                     b_scaled, x_scaled, tol, max_iter, batch,
+                                     &iters_done, &rr_final, verbose,
+                                     &t_setup, &t_up, &t_solve);
+        free_sell32(&S);
       }
-      gpu_result = solve_cg_opencl(n, nnz_full, &S, use_fp32,
-                                   b_scaled, x_scaled, tol, max_iter, batch,
-                                   &iters_done, &rr_final, verbose,
-                                   &t_setup, &t_up, &t_solve);
-      free_sell32(&S);
     }
   }
 
@@ -1357,8 +1575,9 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   }
 
   double t_end = ccx_prof_ms();
-  CCX_PROF_LOG("fast_cg_solve: total=%.2f ms (csr_build=%.2f ms, gpu=%d, block=%d, fp32=%d, nt=%d, niter=%d, neq=%d, nnz=%d)",
-               t_end - t_all0, t_csr - t_all0, ran_on_gpu, block_done, use_fp32, nthreads, (int)iters_done, (int)neq, nnz_full);
+  CCX_PROF_LOG("fast_cg_solve: total=%.2f ms (setup=%.2f ms, gpu=%d, block=%d, fp32=%d, nt=%d, niter=%d, neq=%d, nnz=%d)",
+               t_end - t_all0, (t_setup_end > 0.0) ? t_setup_end - t_all0 : 0.0,
+               ran_on_gpu, block_done, use_fp32, nthreads, (int)iters_done, (int)neq, nnz_full);
 
   *eps = rr_final;
   *niter = iters_done;
@@ -1366,8 +1585,8 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   SFREE(d_scale);
   SFREE(b_scaled);
   SFREE(x_scaled);
-  SFREE(row_ptr);
-  SFREE(col_idx);
-  SFREE(val_f64);
+  if (row_ptr) SFREE(row_ptr);
+  if (col_idx) SFREE(col_idx);
+  if (val_f64) SFREE(val_f64);
   return 0;
 }
