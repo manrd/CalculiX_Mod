@@ -950,8 +950,14 @@ typedef struct {
   float *v32;
 } SellMatrix;
 
-static int build_sell32(int n, const int *row_ptr, const int *col_idx, const double *val64,
-                        int use_fp32, SellMatrix *S, int nthreads) {
+#if defined(__GNUC__) && !defined(__clang__)
+#define CCX_HOT __attribute__((optimize("O3")))
+#else
+#define CCX_HOT
+#endif
+
+static int CCX_HOT build_sell32(int n, const int *row_ptr, const int *col_idx, const double *val64,
+                         int use_fp32, SellMatrix *S, int nthreads) {
   int ns = (n + SELL_CS - 1) / SELL_CS;
   int *sw = (int *)calloc((size_t)ns, sizeof(int));
   int *so = (int *)malloc((size_t)ns * sizeof(int));
@@ -1984,7 +1990,9 @@ static void amg_free_dev(AMGHier *G) {
 }
 
 /* dense SPD inverse via Cholesky (n <= AMG coarse threshold) */
-static int amg_chol_inv(int n, double *A, double *Ainv) {
+static int amg_prof = -1;
+#define AMG_PROF_INIT do { if (amg_prof < 0) amg_prof = getenv("CCX_GPU_AMG_PROF") != NULL; } while (0)
+static int CCX_HOT amg_chol_inv(int n, double *A, double *Ainv) {
   double maxd = 0.0;
   for (int i = 0; i < n; i++) { double d = A[(size_t)i * n + i]; if (d > maxd) maxd = d; }
   if (!(maxd > 0.0)) return 0;
@@ -2021,7 +2029,7 @@ static int amg_chol_inv(int n, double *A, double *Ainv) {
 }
 
 /* Assemble coarse level N (nodes = L->nagg, bdof=6) from level L matrix and L->Q. */
-static int amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int level, int nthreads) {
+static int CCX_HOT amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int level, int nthreads) {
   int nagg = L->nagg;
   if (nagg <= 0) return 0;
   int bd = L->bdof;
@@ -2037,7 +2045,7 @@ static int amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int leve
     int *seen = (int *)calloc((size_t)nagg, sizeof(int));
     int *touched = (int *)malloc((size_t)nagg * sizeof(int));
     if (!tmp || !seen || !touched) fail = 1;
-    #pragma omp for schedule(dynamic)
+    #pragma omp for schedule(dynamic, 32)
     for (int g = 0; g < nagg; g++) {
       if (fail) continue;
       int nt = 0;
@@ -2048,6 +2056,8 @@ static int amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int leve
         if (level == 0) {
           int base = B->so[i / BLOCK_CS] + (i % BLOCK_CS);
           int deg = B->deg[i];
+          double qi[18];
+          for (int k = 0; k < 18; k++) qi[k] = Qi[k];
           for (int t = 0; t <= deg; t++) {
             int slot = base + t * BLOCK_CS;
             int j = (t == 0) ? i : (B->nbi[slot] / VEC_STRIDE);
@@ -2056,22 +2066,22 @@ static int amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int leve
             if (h < 0) continue;
             if (!seen[h]) { seen[h] = 1; touched[nt++] = h; }
             const double *Qj = L->Q + (size_t)j * 18;
-            double temp[3 * 6];
-            for (int r = 0; r < 3; r++) {
-              for (int m = 0; m < 6; m++) {
-                double s = 0.0;
-                for (int c = 0; c < 3; c++)
-                  s += B->v[(size_t)(r * 3 + c) * (size_t)tot + (size_t)slot] * Qj[c * 6 + m];
-                temp[r * 6 + m] = s;
-              }
+            double b00 = B->v[(size_t)0 * tot + slot], b01 = B->v[(size_t)1 * tot + slot], b02 = B->v[(size_t)2 * tot + slot];
+            double b10 = B->v[(size_t)3 * tot + slot], b11 = B->v[(size_t)4 * tot + slot], b12 = B->v[(size_t)5 * tot + slot];
+            double b20 = B->v[(size_t)6 * tot + slot], b21 = B->v[(size_t)7 * tot + slot], b22 = B->v[(size_t)8 * tot + slot];
+            double temp[18];
+            for (int m = 0; m < 6; m++) {
+              double q0 = Qj[m], q1 = Qj[6 + m], q2 = Qj[12 + m];
+              temp[m]      = b00 * q0 + b01 * q1 + b02 * q2;
+              temp[6 + m]  = b10 * q0 + b11 * q1 + b12 * q2;
+              temp[12 + m] = b20 * q0 + b21 * q1 + b22 * q2;
             }
             double *dst = tmp + (size_t)h * 36;
             for (int a = 0; a < 6; a++) {
-              for (int m = 0; m < 6; m++) {
-                double s = 0.0;
-                for (int r = 0; r < 3; r++) s += Qi[r * 6 + a] * temp[r * 6 + m];
-                dst[a * 6 + m] += s;
-              }
+              double qa0 = qi[a], qa1 = qi[6 + a], qa2 = qi[12 + a];
+              double *d = dst + a * 6;
+              for (int m = 0; m < 6; m++)
+                d[m] += qa0 * temp[m] + qa1 * temp[6 + m] + qa2 * temp[12 + m];
             }
           }
         } else {
@@ -2080,23 +2090,25 @@ static int amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int leve
             int h = L->agg_node[j];
             if (h < 0) continue;
             if (!seen[h]) { seen[h] = 1; touched[nt++] = h; }
-            const double *Aptr = L->bval + (size_t)k * 36;
+            const double *A = L->bval + (size_t)k * 36;
             const double *Qj = L->Q + (size_t)j * 36;
-            double temp[6 * 6];
+            double temp[36];
             for (int r = 0; r < 6; r++) {
-              for (int m = 0; m < 6; m++) {
-                double s = 0.0;
-                for (int c = 0; c < 6; c++) s += Aptr[r * 6 + c] * Qj[c * 6 + m];
-                temp[r * 6 + m] = s;
-              }
+              const double *Ar = A + r * 6;
+              double a0 = Ar[0], a1 = Ar[1], a2 = Ar[2], a3 = Ar[3], a4 = Ar[4], a5 = Ar[5];
+              double *tr = temp + r * 6;
+              for (int m = 0; m < 6; m++)
+                tr[m] = a0 * Qj[m] + a1 * Qj[6 + m] + a2 * Qj[12 + m] +
+                        a3 * Qj[18 + m] + a4 * Qj[24 + m] + a5 * Qj[30 + m];
             }
             double *dst = tmp + (size_t)h * 36;
             for (int a = 0; a < 6; a++) {
-              for (int m = 0; m < 6; m++) {
-                double s = 0.0;
-                for (int r = 0; r < 6; r++) s += Qi[r * 6 + a] * temp[r * 6 + m];
-                dst[a * 6 + m] += s;
-              }
+              double q0 = Qi[a], q1 = Qi[6 + a], q2 = Qi[12 + a];
+              double q3 = Qi[18 + a], q4 = Qi[24 + a], q5 = Qi[30 + a];
+              double *d = dst + a * 6;
+              for (int m = 0; m < 6; m++)
+                d[m] += q0 * temp[m] + q1 * temp[6 + m] + q2 * temp[12 + m] +
+                        q3 * temp[18 + m] + q4 * temp[24 + m] + q5 * temp[30 + m];
             }
           }
         }
@@ -2146,29 +2158,32 @@ static int amg_assemble(const BlockSell *B, const AMGLev *L, AMGLev *N, int leve
     for (int g = 0; g < nagg; g++) { free(row_cols[g]); free(row_vals[g]); }
     free(row_cols); free(row_vals); free(row_len); return 0;
   }
-  int rp = 0, pos = 0;
+  /* Expand each coarse block row g into its 6 scalar CSR rows and free its scratch,
+     in parallel (every aggregate owns disjoint output ranges). */
+  #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads)
   for (int g = 0; g < nagg; g++) {
-    int b0 = N->bptr[g], bl = row_len[g];
-    for (int t = 0; t < bl; t++) {
-      N->bcol[b0 + t] = row_cols[g][t];
-      memcpy(N->bval + (size_t)(b0 + t) * 36, row_vals[g] + (size_t)t * 36, 36 * sizeof(double));
-    }
+    int bl = row_len[g];
+    int b0 = N->bptr[g];
+    int *cols = row_cols[g];
+    const double *vals = row_vals[g];
+    for (int t = 0; t < bl; t++) N->bcol[b0 + t] = cols[t];
+    if (bl > 0) memcpy(N->bval + (size_t)b0 * 36, vals, (size_t)bl * 36 * sizeof(double));
     for (int a = 0; a < 6; a++) {
-      N->rptr[6 * g + a] = rp;
+      int pos = 36 * b0 + a * bl * 6;
+      N->rptr[6 * g + a] = pos;
       for (int t = 0; t < bl; t++) {
-        int h = row_cols[g][t];
-        const double *blk = row_vals[g] + (size_t)t * 36 + a * 6;
+        int h = cols[t];
+        const double *blk = vals + (size_t)t * 36 + a * 6;
         for (int b = 0; b < 6; b++) {
           N->rcol[pos] = 6 * h + b;
           N->rval[pos] = blk[b];
           pos++;
         }
-        rp += 6;
       }
     }
-    free(row_cols[g]); free(row_vals[g]);
+    free(cols); free(row_vals[g]);
   }
-  N->rptr[N->n] = rp;
+  N->rptr[N->n] = (int)(totalb * 36LL);
   free(row_cols); free(row_vals); free(row_len);
   return 1;
 }
@@ -2194,9 +2209,12 @@ static int amg_make_dinv(int n, const int *rptr, const int *rcol, const double *
   return 1;
 }
 
-/* spectral radius of D^{-1} A by power iteration (A symmetric SPD, D = diag(1/dinv)) */
-static double amg_rho_jacobi(int n, const int *rptr, const int *rcol, const double *rval,
-                             const double *dinv, int nthreads) {
+/* Spectral radius of D^{-1} A by power iteration on a coarse 6x6 block-CSR level.
+   Blocks give one index per six columns and contiguous 6-dof gathers, cutting index
+   traffic 6x vs the scalar CSR form; the iterate is normalised every step so the
+   growth factor ||y|| is a guaranteed lower bound on rho. */
+static double CCX_HOT amg_rho_block(const AMGLev *L, int nthreads, int *itout) {
+  int nb = L->nodes, n = L->n;
   double *x = (double *)malloc((size_t)n * sizeof(double));
   double *y = (double *)malloc((size_t)n * sizeof(double));
   if (!x || !y) { free(x); free(y); return 0.0; }
@@ -2211,30 +2229,169 @@ static double amg_rho_jacobi(int n, const int *rptr, const int *rcol, const doub
   if (!(nrm > 0.0)) { free(x); free(y); return 0.0; }
   double inv = 1.0 / nrm;
   for (int i = 0; i < n; i++) x[i] *= inv;
-  double rho = 0.0;
-  for (int it = 0; it < 25; it++) {
+  double rho = 0.0, rho_prev = 0.0;
+  int it_done = 0;
+  const int maxit = 20;
+  for (int it = 0; it < maxit; it++) {
     double n2 = 0.0;
     #pragma omp parallel for reduction(+:n2) schedule(static) num_threads(nthreads)
-    for (int i = 0; i < n; i++) {
-      double s = 0.0;
-      for (int k = rptr[i]; k < rptr[i + 1]; k++) s += rval[k] * x[rcol[k]];
-      s *= dinv[i];
-      y[i] = s;
-      n2 += s * s;
+    for (int g = 0; g < nb; g++) {
+      double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0, acc4 = 0.0, acc5 = 0.0;
+      for (int k = L->bptr[g]; k < L->bptr[g + 1]; k++) {
+        const double *A = L->bval + (size_t)k * 36;
+        const double *xh = x + (size_t)L->bcol[k] * 6;
+        double x0 = xh[0], x1 = xh[1], x2 = xh[2], x3 = xh[3], x4 = xh[4], x5 = xh[5];
+        acc0 += A[0] * x0 + A[1] * x1 + A[2] * x2 + A[3] * x3 + A[4] * x4 + A[5] * x5;
+        acc1 += A[6] * x0 + A[7] * x1 + A[8] * x2 + A[9] * x3 + A[10] * x4 + A[11] * x5;
+        acc2 += A[12] * x0 + A[13] * x1 + A[14] * x2 + A[15] * x3 + A[16] * x4 + A[17] * x5;
+        acc3 += A[18] * x0 + A[19] * x1 + A[20] * x2 + A[21] * x3 + A[22] * x4 + A[23] * x5;
+        acc4 += A[24] * x0 + A[25] * x1 + A[26] * x2 + A[27] * x3 + A[28] * x4 + A[29] * x5;
+        acc5 += A[30] * x0 + A[31] * x1 + A[32] * x2 + A[33] * x3 + A[34] * x4 + A[35] * x5;
+      }
+      const double *dg = L->dinv + (size_t)g * 6;
+      double *yg = y + (size_t)g * 6;
+      double y0 = acc0 * dg[0], y1 = acc1 * dg[1], y2 = acc2 * dg[2];
+      double y3 = acc3 * dg[3], y4 = acc4 * dg[4], y5 = acc5 * dg[5];
+      yg[0] = y0; yg[1] = y1; yg[2] = y2; yg[3] = y3; yg[4] = y4; yg[5] = y5;
+      n2 += y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3 + y4 * y4 + y5 * y5;
     }
+    rho_prev = rho;
     rho = sqrt(n2);
     if (!(rho > 0.0)) break;
+    it_done = it + 1;
     double rinv = 1.0 / rho;
     #pragma omp parallel for schedule(static) num_threads(nthreads)
     for (int i = 0; i < n; i++) x[i] = y[i] * rinv;
+    if (it >= 9 && fabs(rho - rho_prev) <= 5e-4 * rho) break;
   }
   free(x); free(y);
+  if (itout) *itout = it_done;
   return rho;
+}
+
+/* Local QR of one aggregate's per-dof near-null block (rows x 6 -> Q rows x 6, R 6x6).
+   Rank-deficient input columns are completed with orthonormal directions; the returned
+   Q is verified orthonormal so the Galerkin coarse operator stays SPD. */
+static int CCX_HOT amg_agg_qr(const AMGLev *L, AMGLev *N, int cur, const double *Qd, int nvec,
+                      int g, double **blocp, size_t *capp) {
+  int bdof = L->bdof;
+  int m0 = L->agg_ptr[g], m1 = L->agg_ptr[g + 1];
+  int sz = m1 - m0;
+  int rows = sz * bdof;
+  if (rows < 6) return 0;
+  double *bloc = *blocp;
+  if ((size_t)rows > *capp) {
+    double *nb = (double *)realloc(bloc, (size_t)rows * 6 * sizeof(double));
+    if (!nb) return 0;
+    bloc = nb;
+    *blocp = nb;
+    *capp = (size_t)rows;
+  }
+  for (int idx = 0; idx < sz; idx++) {
+    int node = L->agg_mem[m0 + idx];
+    for (int a = 0; a < bdof; a++) {
+      int dof = node * bdof + a;
+      double *dst = bloc + (size_t)(idx * bdof + a) * 6;
+      if (cur == 0) {
+        for (int m = 0; m < 6; m++) dst[m] = Qd[(size_t)m * nvec + dof];
+      } else {
+        const double *src = L->Bnear + (size_t)node * 36 + (size_t)a * 6;
+        for (int m = 0; m < 6; m++) dst[m] = src[m];
+      }
+    }
+  }
+  double R[36], colscale[6];
+  memset(R, 0, sizeof(R));
+  for (int m = 0; m < 6; m++) {
+    double s2 = 0.0;
+    for (int r = 0; r < rows; r++) s2 += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + m];
+    double s = sqrt(s2);
+    colscale[m] = s;
+    if (s > 0.0) {
+      double inv = 1.0 / s;
+      for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] *= inv;
+    }
+  }
+  for (int m = 0; m < 6; m++) {
+    for (int pass = 0; pass < 2; pass++) {
+      for (int p = 0; p < m; p++) {
+        double dot = 0.0;
+        for (int r = 0; r < rows; r++) dot += bloc[(size_t)r * 6 + p] * bloc[(size_t)r * 6 + m];
+        if (pass == 0) R[p * 6 + m] = dot;
+        else R[p * 6 + m] += dot;
+        for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] -= dot * bloc[(size_t)r * 6 + p];
+      }
+    }
+    double n2 = 0.0;
+    for (int r = 0; r < rows; r++) n2 += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + m];
+    double nr = sqrt(n2);
+    /* input columns are float32-rounded: a genuine linear dependence leaves a
+       residual at the 1e-8 level, so anything below 1e-5 is rank-deficient and
+       completed with an orthonormal direction. */
+    if (nr > 1e-5) {
+      R[m * 6 + m] = nr;
+      double inv = 1.0 / nr;
+      for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] *= inv;
+    } else {
+      R[m * 6 + m] = 0.0;
+      int best_r = -1;
+      double best = 0.0;
+      for (int r = 0; r < rows; r++) {
+        double s = 0.0;
+        for (int p = 0; p < m; p++) s += bloc[(size_t)r * 6 + p] * bloc[(size_t)r * 6 + p];
+        double v = 1.0 - s;
+        if (v > best) { best = v; best_r = r; }
+      }
+      if (best_r < 0 || best <= 1e-12) return 0;
+      for (int r = 0; r < rows; r++) {
+        double s = (r == best_r) ? 1.0 : 0.0;
+        for (int p = 0; p < m; p++) s -= bloc[(size_t)best_r * 6 + p] * bloc[(size_t)r * 6 + p];
+        bloc[(size_t)r * 6 + m] = s;
+      }
+      for (int pass = 0; pass < 2; pass++) {
+        for (int p = 0; p < m; p++) {
+          double dot = 0.0;
+          for (int r = 0; r < rows; r++) dot += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + p];
+          for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] -= dot * bloc[(size_t)r * 6 + p];
+        }
+      }
+      double nn = 0.0;
+      for (int r = 0; r < rows; r++) nn += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + m];
+      nn = sqrt(nn);
+      if (!(nn > 1e-12)) return 0;
+      double inv = 1.0 / nn;
+      for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] *= inv;
+    }
+  }
+  /* verify the aggregate basis is orthonormal (protects the coarse SPD property) */
+  for (int p = 0; p < 6; p++) {
+    for (int q = 0; q < 6; q++) {
+      double d = 0.0;
+      for (int r = 0; r < rows; r++) d += bloc[(size_t)r * 6 + p] * bloc[(size_t)r * 6 + q];
+      double want = (p == q) ? 1.0 : 0.0;
+      if (fabs(d - want) > 1e-8) return 0;
+    }
+  }
+  for (int m = 0; m < 6; m++)
+    for (int p = 0; p < 6; p++) R[p * 6 + m] *= colscale[m];
+  for (int idx = 0; idx < sz; idx++) {
+    int node = L->agg_mem[m0 + idx];
+    for (int a = 0; a < bdof; a++) {
+      double *dst = L->Q + (size_t)(node * bdof + a) * 6;
+      const double *src = bloc + (size_t)(idx * bdof + a) * 6;
+      for (int k = 0; k < 6; k++) dst[k] = src[k];
+    }
+  }
+  memcpy(N->Bnear + (size_t)g * 36, R, 36 * sizeof(double));
+  return 1;
 }
 
 /* Build full hierarchy (host). Qd is 6*nvec doubles, mode-major (float32-rounded). */
 static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthreads) {
+  AMG_PROF_INIT;
   memset(G, 0, sizeof(*G));
+  double t_b0 = ccx_prof_ms(), t_act = 0.0, t_agg = 0.0, t_qr = 0.0, t_dof = 0.0, t_asm = 0.0,
+         t_rho = 0.0, t_chol = 0.0, t_lv0 = 0.0, tp = 0.0;
   if (VEC_STRIDE != 3) return 0;
   int nk = B->nk;
   if (nk <= 0 || !Qd) return 0;
@@ -2248,6 +2405,14 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
       for (int m = 0; m < 6; m++) if (Qd[(size_t)m * nvec + e] != 0.0) { active_node[i] = 1; break; }
     }
   }
+  int nactive = 0;
+  for (int i = 0; i < nk; i++) nactive += active_node[i] ? 1 : 0;
+  if (nactive < 2) {
+    free(active_node);
+    return 0;
+  }
+  t_act = ccx_prof_ms() - t_b0;
+  tp = ccx_prof_ms();
   int cur = 0;
   AMGLev *L0 = &G->lev[0];
   L0->nodes = nk; L0->bdof = 3; L0->n = nvec; L0->tot = B->tot;
@@ -2285,7 +2450,15 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
         } else if (nagg > 0) {
           agg_node[i] = nagg - 1;
         } else {
-          agg_node[i] = nagg++;
+          /* No aggregate exists yet and this node has no unassigned active
+             neighbour: pair it with another unassigned active node so level-0
+             aggregates always hold at least two nodes (6 rows for the 3x6 QR). */
+          int pair = -1;
+          for (int j = i + 1; j < nodes; j++) if (agg_node[j] == -2) { pair = j; break; }
+          if (pair < 0) { free(agg_node); free(active_node); return 0; }
+          agg_node[i] = nagg;
+          agg_node[pair] = nagg;
+          nagg++;
         }
       }
     } else {
@@ -2329,6 +2502,7 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
     for (int g = 0; g < nagg; g++) curpos[g] = L->agg_ptr[g];
     for (int i = 0; i < nodes; i++) if (agg_node[i] >= 0) L->agg_mem[curpos[agg_node[i]]++] = i;
     free(curpos);
+    { double tn = ccx_prof_ms(); t_agg += tn - tp; tp = tn; }
 
     /* local QR of per-aggregate near-null blocks: Q orthonormal, B_local = Q R;
        rank-deficient columns are completed with arbitrary orthonormal directions. */
@@ -2337,99 +2511,20 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
     memset(N, 0, sizeof(*N));
     N->Bnear = (double *)calloc((size_t)nagg * 36, sizeof(double));
     if (!L->Q || !N->Bnear) { free(active_node); return 0; }
-    double *bloc = NULL;
-    size_t bloc_cap = 0;
-    for (int g = 0; g < nagg; g++) {
-      int m0 = L->agg_ptr[g], m1 = L->agg_ptr[g + 1];
-      int sz = m1 - m0;
-      int rows = sz * bdof;
-      if (rows < 6) { free(bloc); free(active_node); return 0; }
-      if ((size_t)rows > bloc_cap) {
-        double *nb = (double *)realloc(bloc, (size_t)rows * 6 * sizeof(double));
-        if (!nb) { free(bloc); free(active_node); return 0; }
-        bloc = nb; bloc_cap = (size_t)rows;
+    int qr_fail = 0;
+    #pragma omp parallel num_threads(nthreads) reduction(|:qr_fail)
+    {
+      double *bloc = NULL;
+      size_t bloc_cap = 0;
+      #pragma omp for schedule(dynamic, 64)
+      for (int g = 0; g < nagg; g++) {
+        if (!amg_agg_qr(L, N, cur, Qd, nvec, g, &bloc, &bloc_cap)) qr_fail = 1;
       }
-      for (int idx = 0; idx < sz; idx++) {
-        int node = L->agg_mem[m0 + idx];
-        for (int a = 0; a < bdof; a++) {
-          int dof = node * bdof + a;
-          for (int m = 0; m < 6; m++) {
-            double v;
-            if (cur == 0) v = Qd[(size_t)m * nvec + dof];
-            else v = L->Bnear[(size_t)node * 36 + (size_t)a * 6 + m];
-            bloc[(size_t)(idx * bdof + a) * 6 + m] = v;
-          }
-        }
-      }
-      double R[36], colscale[6];
-      memset(R, 0, sizeof(R));
-      for (int m = 0; m < 6; m++) {
-        double s2 = 0.0;
-        for (int r = 0; r < rows; r++) s2 += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + m];
-        double s = sqrt(s2);
-        colscale[m] = s;
-        if (s > 0.0) {
-          double inv = 1.0 / s;
-          for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] *= inv;
-        }
-      }
-      for (int m = 0; m < 6; m++) {
-        for (int p = 0; p < m; p++) {
-          double dot = 0.0;
-          for (int r = 0; r < rows; r++) dot += bloc[(size_t)r * 6 + p] * bloc[(size_t)r * 6 + m];
-          R[p * 6 + m] = dot;
-          for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] -= dot * bloc[(size_t)r * 6 + p];
-        }
-        double n2 = 0.0;
-        for (int r = 0; r < rows; r++) n2 += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + m];
-        double nr = sqrt(n2);
-        if (nr > 1e-11) {
-          R[m * 6 + m] = nr;
-          double inv = 1.0 / nr;
-          for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] *= inv;
-        } else {
-          R[m * 6 + m] = 0.0;
-          int best_r = -1;
-          double best = 0.0;
-          for (int r = 0; r < rows; r++) {
-            double s = 0.0;
-            for (int p = 0; p < m; p++) s += bloc[(size_t)r * 6 + p] * bloc[(size_t)r * 6 + p];
-            double v = 1.0 - s;
-            if (v > best) { best = v; best_r = r; }
-          }
-          if (best_r < 0 || best <= 1e-12) { free(bloc); free(active_node); return 0; }
-          for (int r = 0; r < rows; r++) {
-            double s = (r == best_r) ? 1.0 : 0.0;
-            for (int p = 0; p < m; p++) s -= bloc[(size_t)best_r * 6 + p] * bloc[(size_t)r * 6 + p];
-            bloc[(size_t)r * 6 + m] = s;
-          }
-          for (int p = 0; p < m; p++) {
-            double dot = 0.0;
-            for (int r = 0; r < rows; r++) dot += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + p];
-            for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] -= dot * bloc[(size_t)r * 6 + p];
-          }
-          double nn = 0.0;
-          for (int r = 0; r < rows; r++) nn += bloc[(size_t)r * 6 + m] * bloc[(size_t)r * 6 + m];
-          nn = sqrt(nn);
-          if (!(nn > 1e-12)) { free(bloc); free(active_node); return 0; }
-          double inv = 1.0 / nn;
-          for (int r = 0; r < rows; r++) bloc[(size_t)r * 6 + m] *= inv;
-        }
-      }
-      for (int m = 0; m < 6; m++)
-        for (int p = 0; p < 6; p++) R[p * 6 + m] *= colscale[m];
-      for (int idx = 0; idx < sz; idx++) {
-        int node = L->agg_mem[m0 + idx];
-        for (int a = 0; a < bdof; a++) {
-          double *dst = L->Q + (size_t)(node * bdof + a) * 6;
-          const double *src = bloc + (size_t)(idx * bdof + a) * 6;
-          for (int k = 0; k < 6; k++) dst[k] = src[k];
-        }
-      }
-      memcpy(N->Bnear + (size_t)g * 36, R, 36 * sizeof(double));
+      free(bloc);
     }
-    free(bloc);
+    if (qr_fail) { free(active_node); return 0; }
     free(L->Bnear); L->Bnear = NULL; /* no longer needed after building Q */
+    { double tn = ccx_prof_ms(); t_qr += tn - tp; tp = tn; }
 
     /* dof member CSR + per-dof aggregate map */
     L->agg_dof = (int *)malloc((size_t)L->n * sizeof(int));
@@ -2452,8 +2547,11 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
       for (int d = 0; d < bdof; d++) L->dof_mem[cp2[a]++] = i * bdof + d;
     }
     free(cp2);
+    { double tn = ccx_prof_ms(); t_dof += tn - tp; tp = tn; }
 
     if (!amg_assemble(B, L, N, cur, nthreads)) { free(active_node); return 0; }
+    { double tn = ccx_prof_ms(); double dt = tn - tp; t_asm += dt; tp = tn;
+      if (amg_prof) fprintf(stderr, "[AMG-PROF]   asm L%d nagg=%d nodes=%d nblk=%d: %.1f ms\n", cur, nagg, nodes, N->nblk, dt); }
     G->nlev = cur + 2;
     if (N->n <= max_coarse) break;
     cur++;
@@ -2466,16 +2564,21 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
   L0->dinv = (double *)malloc((size_t)L0->n * sizeof(double));
   if (!L0->dinv) return 0;
   for (int i = 0; i < L0->n; i++) L0->dinv[i] = 1.0;
+  { double tn = ccx_prof_ms(); t_lv0 = tn - tp; tp = tn; }
 
   /* spectral radii for intermediate coarse levels (level 0 is estimated on GPU) */
   for (int l = 1; l < G->nlev - 1; l++) {
+    double t_l0 = ccx_prof_ms();
     AMGLev *Lc = &G->lev[l];
     Lc->dinv = (double *)malloc((size_t)Lc->n * sizeof(double));
     if (!Lc->dinv) return 0;
     if (!amg_make_dinv(Lc->n, Lc->rptr, Lc->rcol, Lc->rval, Lc->dinv)) return 0;
-    Lc->rho = amg_rho_jacobi(Lc->n, Lc->rptr, Lc->rcol, Lc->rval, Lc->dinv, nthreads);
+    double t_r1 = ccx_prof_ms();
+    int rit = 0;
+    Lc->rho = amg_rho_block(Lc, nthreads, &rit) * 1.03;
     if (!(Lc->rho > 0.0)) return 0;
     Lc->omega = 2.0 / (Lc->rho * (1.1 + 1.0 / 30.0));
+    double t_r2 = ccx_prof_ms();
     /* convert the coarse scalar CSR into SELL-32 (coalesced GPU SpMV) and drop the CSR */
     SellMatrix S;
     memset(&S, 0, sizeof(S));
@@ -2484,9 +2587,13 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
     free(S.v32);
     free(Lc->rptr); free(Lc->rcol); free(Lc->rval);
     Lc->rptr = NULL; Lc->rcol = NULL; Lc->rval = NULL;
+    double t_r3 = ccx_prof_ms();
+    if (amg_prof) fprintf(stderr, "[AMG-PROF]   L%d n=%d nnz=%d stot=%d rho=%.3f it=%d | dinv=%.1f rho_it=%.1f sell=%.1f ms\n",
+                           l, Lc->n, Lc->nnz, Lc->stot, Lc->rho, rit, t_r1 - t_l0, t_r2 - t_r1, t_r3 - t_r2);
   }
 
   /* dense inverse at coarsest level */
+  { double tn = ccx_prof_ms(); t_rho = tn - tp; tp = tn; }
   AMGLev *Last = &G->lev[G->nlev - 1];
   int nc = Last->n;
   if (nc <= 0) return 0;
@@ -2506,6 +2613,12 @@ static int amg_build(AMGHier *G, const BlockSell *B, const double *Qd, int nthre
   Last->dense_inv = Ainv;
   free(Last->rptr); free(Last->rcol); free(Last->rval);
   Last->rptr = NULL; Last->rcol = NULL; Last->rval = NULL;
+  { double tn = ccx_prof_ms(); t_chol = tn - tp; }
+  if (amg_prof) {
+    fprintf(stderr, "[AMG-PROF] total=%.1f ms | active=%.1f agg=%.1f qr=%.1f dof=%.1f asm=%.1f lv0=%.1f rho+sell=%.1f chol=%.1f\n",
+            ccx_prof_ms() - t_b0, t_act, t_agg, t_qr, t_dof, t_asm, t_lv0, t_rho, t_chol);
+    fflush(stderr);
+  }
   return 1;
 }
 
@@ -2922,7 +3035,7 @@ static int solve_cg_opencl_block_amg(const BlockSell *B, const double *b_full, d
   const char *amg_stage = "init";
   int ok = 1, converged = 0;
   ITG iter = 0;
-  double rr = 0.0, rz = 0.0, ta0 = 0.0, ta1 = 0.0, ta2 = 0.0, ta3 = 0.0;
+  double rr = 0.0, rz = 0.0, ta0 = 0.0, ta1 = 0.0, ta2 = 0.0, ta3 = 0.0, ta_pow = 0.0;
   cl_mem d_part = NULL, d_state = NULL;
   double *tmpv = NULL;
   memset(&G, 0, sizeof(G));
@@ -3029,7 +3142,8 @@ static int solve_cg_opencl_block_amg(const BlockSell *B, const double *b_full, d
     if (!amg_write(o->d_x, tmpv, vbytes)) { ok = 0; goto amg_cleanup; }
   }
   amg_stage = "power";
-  for (int it = 0; it < 20 && ok; it++) {
+  int powit = 10;
+  for (int it = 0; it < powit && ok; it++) {
     if (!amg_spmv(&G, 0, o->d_x, o->d_p)) { ok = 0; break; }
     if (!amg_set_1i(o->ak_dot_part, 0, nvec) || !amg_set_mem(o->ak_dot_part, 1, o->d_p) ||
         !amg_set_mem(o->ak_dot_part, 2, o->d_p) || !amg_set_mem(o->ak_dot_part, 3, d_part) ||
@@ -3050,6 +3164,12 @@ static int solve_cg_opencl_block_amg(const BlockSell *B, const double *b_full, d
   if (verbose) {
     printf("  [GPU-AMG] rho0=%.4f omega0=%.4f\n", rho0, G.lev[0].omega);
     fflush(stdout);
+  }
+  ta_pow = ccx_prof_ms();
+  if (amg_prof) {
+    fprintf(stderr, "[AMG-PROF] driver build=%.1f ms | buf_writes=%.1f ms | pow=%.1f ms\n",
+            ta1 - ta0, ta2 - ta1, ta_pow - ta2);
+    fflush(stderr);
   }
 
   /* outer PCG with V-cycle preconditioner; scalar state lives on the device and

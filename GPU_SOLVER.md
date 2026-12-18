@@ -34,6 +34,7 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | `CCX_GPU_PREC=2` | off | experimental mixed solver: float32 matrix + float64 vectors/state inner PCG, with float64 iterative-refinement corrections against the float64 matrix (`CCX_GPU_ETA`, default `1e-2`, sets the inner relative residual target) |
 | `CCX_GPU_AMG=1` | off | experimental **UA-AMG V-cycle preconditioner** for the FP64 block path (6 rigid near-null modes, greedy node aggregation, Chebyshev degree-1/Jacobi smoother, dense coarse inverse); see the UA-AMG section below.  On any hierarchy-build, upload or PCG failure/non-convergence it retries the existing rigid-mode block PCG, so the fallback path is unchanged |
 | `CCX_GPU_AMG_BATCH=n` | `1` | AMG outer PCG iterations queued between host convergence checks (`n=1` checks every iteration; larger batches reduce host syncs but may execute extra iterations/V-cycles after convergence -- did not pay off in laptop tests) |
+| `CCX_GPU_AMG_PROF=1` | off | diagnostic only: print the per-level host build breakdown (aggregation, QR, level-0 assembly, coarse `dinv`/rho/SELL, dense Cholesky) and the driver's build/buffer-write/GPU-power-iteration split to stderr; does not change the solve |
 | `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64) |
 | `CCX_GPU_MAXIT=n` | `100000` | iteration cap before the CPU fallback is used |
 | `CCX_GPU_BATCH=n` | `16` | iterations between host convergence checks |
@@ -350,12 +351,13 @@ for later if the UA V-cycle needs fewer iterations.
 
 # First implementation of the recommendation: UA-AMG preconditioner (2026-12-18)
 
-Status: **implemented and validated end-to-end on the local laptop GPU, opt-in via
+Status: **implemented, host-setup optimised and fleet-validated, opt-in via
 `CCX_GPU_AMG=1`**.  The default path is deliberately still the previous FP64 block
 SELL-32 PCG + rigid-mode additive coarse preconditioner (`CCX_GPU_AMG=0` default)
-until the new path is validated on the Linux/NVIDIA and AMD fleet hosts and across the
-multi-deck suite; the LAN/VPN was unreachable during this implementation session, so
-only the local Windows RTX 3050 was measured.  Linux compilation was checked in WSL.
+until the remaining solver-level open points listed at the end of this section are
+closed.  The first measurements on the local laptop GPU (RTX 3050, Windows) are kept
+below as historical reference; the cleaned defaults were re-measured on cfd-1 and
+across the fleet (round 4 section below).
 
 ### What was implemented (`src/gpu_solver.c`)
 
@@ -385,13 +387,16 @@ of the existing FP64 block PCG (no change to the fine operator, scaling, toleran
   k=20: 5 levels, 312), where a dense Cholesky inverse is built on the host and solved
   by one GEMV kernel on the GPU.  Coarse operators remain FP64.
 - **Smoother**: one damped-Jacobi / Chebyshev degree-1 step pre and post per level,
-  `omega = 2 / (rho * (1.1 + 1/30))`, with `rho` of `D^{-1}A` estimated by 20 power
+  `omega = 2 / (rho * (1.1 + 1/30))`, with `rho` of `D^{-1}A` estimated by 10 power
   iterations at level 0 (queued entirely on the GPU, state on device, initial vector is
-  a deterministic hash-like random vector; factor 1.02 safety) and 25 CPU power
-  iterations on intermediate coarse levels (diagonal inverse from the 6x6 diagonal
-  blocks).  Level 0's scaled diagonal is the identity.  Coarse levels are converted from
-  the transient scalar CSR to a scalar SELL-32 layout for coalesced SpMV, then the CSR
-  is freed.
+  a deterministic hash-like random vector; factor 1.02 safety) and on intermediate
+  coarse levels by `amg_rho_block` (6x6 block-CSR power iteration with the per-dof
+  diagonal inverse: one index per six columns, iterate renormalised every step so the
+  growth factor is a guaranteed lower bound on `rho`, at most 20 iterations, early stop
+  once `it >= 9` and `|rho - rho_prev| <= 5e-4 rho`, result multiplied by 1.03 safety).
+  Level 0's scaled diagonal is the identity.  Coarse levels are converted from the
+  transient scalar CSR to a scalar SELL-32 layout for coalesced SpMV, then the CSR is
+  freed.
 - **Fused V-cycle kernels** (each level runs only 4 kernels, not 7): pre-smooth +
   SpMV (`ak_bspmv_jpre` / `ak_sell_jpre`), residual + restriction in one kernel
   (`ak_restrict_res`, which computes `Q^T (b - A x_pre)` without materialising a
@@ -441,28 +446,152 @@ up-front batched reductions change the last digit).  Level sizes at k20:
 345,681 nodes (1,037,043 scalar dofs) -> 12,220 nodes (73,320) -> 1,835 (11,010) ->
 234 (1,404) -> 52 (312, dense).
 
-### Remaining work / limits of this first AMG version
+### Remaining work / limits of this AMG version
 
-- **Fleet validation pending**: run on cfd-1 (RTX 3060, Linux), ar-w02/ar-w04 (AMD
-  RX 6600 / RX 7700 XT, Windows) and the multi-deck suite before making AMG the default;
-  the code path is opt-in so existing users are unaffected.
-- **Host setup is the next bottleneck**: at k10 host setup was 125 ms in an unloaded
-  profile (aggregation+QR 7.5 ms, level-0 Galerkin assembly 83.8 ms, coarse rho
-  17.4 ms, SELL conversion 2.8 ms); k20 scales to ~0.7-0.9 s.  The level-0 Galerkin
-  assembly walks all fine 3x3 blocks in OpenMP; blocking/vectorizing that inner loop and
-  possibly skipping explicit zeros are the obvious next optimizations.  Setup is not
-  cached across steps yet.
-- **Iteration count / preconditioner room**: no strength-of-connection filtering or
-  energy-minimising aggregation yet; coarse operators use scalar SELL-32 (padding 1.9 %
-  at k10 level 1) rather than a block-6x6 kernel.  Degree-3 Chebyshev would reduce
-  iterations to ~28-30 at k4/k6 in the pyamg prototype but costs three SpMVs per
-  pre/post smooth (6 vs 2 per cycle), so degree 1 is the better time choice here.
-  The simple greedy aggregation already matched/beat pyamg default UA's 60/62 k4/k6
-  iteration counts in the prototype (46/45), so no strength-of-connection filtering
-  was added yet.
-- **Only tested on the M8 pure-bending bar decks k4/k10/k20** (plus fallback
-  `CCX_GPU_COARSE=0` / non-AMG paths); stress test on tets, shells, MPCs,
-  constrained/MPC heavy models, and multiple steps is needed before default-on.
+- **Not yet default-on**: opt-in `CCX_GPU_AMG=1` only.  Still needed before flipping
+  the default: multi-step / multi-`*STATIC` models, a wider element mix (tets, shells,
+  MPC-heavy and contact models), and caching the setup across repeated steps.
+- **Preconditioner room**: no strength-of-connection filtering or energy-minimising
+  aggregation yet; coarse operators use scalar SELL-32 (padding 1.9 % at k10 level 1)
+  rather than a block-6x6 kernel.  Degree-3 Chebyshev would reduce iterations to ~28-30
+  at k4/k6 in the pyamg prototype but costs three SpMVs per pre/post smooth (6 vs 2 per
+  cycle), so degree 1 is the better time choice here.  The simple greedy aggregation
+  already matched/beat pyamg default UA's 60/62 k4/k6 iteration counts in the prototype
+  (46/45), so no strength-of-connection filtering was added yet.
+- **Host setup remaining** (see the profiler breakdown in the round-4 section): at k20
+  coarse `rho` iteration + SELL conversion (~305 ms of 528 ms on busy cfd-1) and the
+  level-0 Galerkin assembly (~172-182 ms) dominate; the coarse `rho` power iteration on
+  level 1 alone is ~190 ms (20 iterations over 10.36 M scalar nnz).
+- **Small patch decks**: with fewer than 2 active nodes the level-0 local QR has no
+  rows and the hierarchy build deliberately fails, falling back to the rigid-mode block
+  PCG (e01/e04/e06 patch decks -> 16 iterations, exact same answer).
+
+## Host-setup optimisation and fleet validation (round 4, 2026-12-18)
+
+All accuracy gates are unchanged (FP64 matrix/vectors, `1e-8` tolerance, closed-form
+bar field error at the 7-digit print floor).  The source was cleaned of every temporary
+debug knob before these runs: `CCX_GPU_AMG_PROF=1` is the only remaining diagnostic
+(prints timings only), the experimental `CRHO/RHOIT/POWIT/DUMP/DUMPF/DBG` env vars,
+`amg_rho_jacobi` and `amg_gershgorin` were removed, and the driver uses `powit = 10`.
+
+### What changed in the host build
+
+| change | detail |
+|---|---|
+| **Parallel aggregate QR** | QR of each aggregate's near-null block extracted into `amg_agg_qr()`; loop over aggregates is `#pragma omp parallel for schedule(dynamic, 64)` with one reused `bloc` workspace per thread (formerly serial with a single buffer).  Also verifies the returned 6-column basis is orthonormal to `1e-8`. |
+| **Parallel, unrolled Galerkin assembly** | `amg_assemble()` accumulates each aggregate's 6x6 blocks with `#pragma omp for schedule(dynamic, 32)` over aggregates (thread-local `tmp` + `touched`/`seen` scratch); inner 3x6 / 6x6 `Q^T A Q` products unrolled to scalar locals (no `r,c,m` loops); per-aggregate row scratch moved to the heap; the serial CSR expansion tail is now a parallel per-level expansion (`schedule(dynamic, 16)`, disjoint output ranges per aggregate). |
+| **`CCX_HOT` (`__attribute__((optimize("O3")))` under GCC, empty otherwise)** | applied to `build_sell32`, `amg_chol_inv`, `amg_assemble`, `amg_rho_block`, `amg_agg_qr` (translation unit is otherwise compiled without `-O3`). |
+| **Block-CSR coarse rho** | `amg_rho_block()` replaces the scalar-CSR power iteration on intermediate coarse levels: 6x6 block-CSR matvec (one column index per 6 dofs), block-diagonal 6-dof inverse normalisation, iterate renormalised each step, max 20 iterations, early stop at `it >= 9 && abs(rho - rho_prev) <= 5e-4*rho`, then `rho *= 1.03` safety factor; `itout` reports iterations used. |
+| **Level-0 GPU power iteration** | `powit` reduced from 20 to 10 in the driver (state stays on device; factor 1.02). |
+| **Tiny-system safety** | `amg_build` returns 0 when fewer than 2 active nodes; a root with no unassigned active neighbour is paired with the next unassigned active node so every level-0 aggregate has at least 2 nodes (6 rows for the 3x6 QR). |
+| **Profiler flag** | `CCX_GPU_AMG_PROF=1`: cached static flag, per-level assembly ms, coarse `dinv/rho_it/sell` ms, total split (`active, agg, qr, dof, asm, lv0, rho+sell, chol`), and driver `build | buf_writes | pow`. |
+
+### Measured on cfd-1 (RTX 3060 12 GB, Linux, OpenCL 3.0 CUDA, `OMP_NUM_THREADS=4`)
+
+Host CPU was shared with 12 STAR-CCM+ workers (load ~12.5/16), so the *host* columns
+move with contention; the solve column is GPU-dominated and stable to ~0.2 %.
+
+Final cleaned binary, bar ladder (`CCX_GPU_AMG=1`):
+
+| rung | nk / nvec | levels / coarse_n | iters | relres | host_setup | upload+setup | solve | closed-form field error |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| k4 | 3,665 / 10,995 | 3 / 258 | 48 | 9.887e-9 | 8.4 ms | 2.1 ms | 21.9 ms | 1.7486884873144747e-07 |
+| k10 | 46,541 / 139,623 | 4 / 312 | 59 | 7.796e-9 | 81.6 ms | 54.3 ms | 168.0 ms | 1.498875847115948e-07 |
+| k20 | 345,681 / 1,037,043 | 5 / 312 | 81 | 8.687e-9 | 613-624 ms | 480-492 ms | 1571-1574 ms | 1.7486884873144747e-07 |
+
+Closed-form check `m8lib.check_bar(..., m8lib.KNOWN)`: `tip_uy_min = -2.859286e-05`,
+`tip_rel = 9.992505643489796e-08` unchanged at all rungs; `error condition = 0`.
+(Baseline block PCG: k20 2,192 iters, solve ~12.7 s.)
+
+Profiler breakdown with `CCX_GPU_AMG_PROF=1` (same busy host; `total` is host_setup):
+
+| rung | total | active | agg | qr | dof | asm (L0 / higher) | lv0 | rho+sell (rho_it / sell / dinv) | chol | buf_writes | pow |
+|---|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|
+| k4 | 11.3 | 0.0 | 0.2 | 0.3 | 0.0 | 3.1 (2.9 / 0.2) | 0.0 | 0.3 (0.1 / 0.2 / 0.0) | 7.2 | 6.5 | 1.2 |
+| k10 | 61.6 | 0.1 | 0.7 | 2.7 | 0.3 | 30.8 (29.4 / 1.5) | 0.3 | 14.9 (5.3 / 9.2 / 0.7) | 11.6 | 98.9 | 10.2 |
+| k20 | 527.6 | 0.8 | 2.4 | 18.9 | 1.9 | 182.2 (171.9 / 10.3) | 4.6 | 304.5 (241.0 / 56.6 / 6.8) | 12.3 | 519.3 | 68.2 |
+
+Coarse level detail at k20: L1 n=73,320, 287,642 block rows (10.36 M scalar nnz),
+`rho=2.015` after 20 iterations (190.3 ms), SELL conversion 48.9 ms; L2 n=11,010,
+`rho=1.790` after 20 iterations (50.5 ms), SELL 7.4 ms; L3 n=1,404, `rho=1.943`
+(0.2 ms), SELL 0.3 ms.  `pow=68.2 ms` is the 10 level-0 GPU power iterations and is
+included in `solve`, not in `host_setup`/`upload+setup` (`buf_writes` alone is
+`upload+setup`).  The obvious next host targets are therefore the coarse `rho`
+iteration (~190 ms at k20 level 1), the coarse SELL conversion (~49 ms) and the
+level-0 assembly (~172 ms).
+
+### Multi-deck sweep
+
+`ccx_lab` selected suite (`deck_sel.zip`, same 15 decks as earlier rounds; decks with
+plain `*STATIC` get `, SOLVER=ITERATIVE SCALING` appended; `.dat` compared with
+`CCX_NO_GPU=1` CPU fallback and printed-field max relative diff `md`).  Run on cfd-1
+(`multi_amg5.out`) and repeated on ar-w01 (RTX 5070, Windows, identical GPU iteration
+counts): **14 OK, 1 SKIP (m49_heat_steady: no `*STATIC` insert), 0 failures**.
+Level-0 tiny systems e01/e04/e06 fall back to block PCG as designed (16 iterations,
+exact matching `.dat`).
+
+| deck | GPU iters | CPU iters | GPU t s | CPU t s | md (cfd-1) | md (ar-w01) |
+|---|---:|---:|---:|---:|---:|---:|
+| e01_patch_c3d8 (fallback) | 16 | 2 | 0.18 | 0.00 | 1.67e-05 | 1.67e-05 |
+| e04_patch_c3d20r (fallback) | 16 | 2 | 0.34 | 0.01 | 2.19e-05 | 2.19e-05 |
+| e06_patch_c3d10 (fallback) | 16 | 3 | 0.24 | 0.00 | 9.93e-16 | 6.67e-16 |
+| m01_ortho_uniaxial | 12 | 16 | 0.15 | 0.00 | 3.10e-04 | 3.10e-04 |
+| m02_aniso21_row | 12 | 16 | 0.15 | 0.00 | 3.10e-04 | 3.10e-04 |
+| m05_lame_cax8 | 24 | 24 | 0.15 | 0.00 | 1.76e-23 | 0.00e+00 |
+| m05_therm_3d (no solve) | - | - | 0.00 | 0.00 | 0.00e+00 | 0.00e+00 |
+| m06_gravity | 56 | 56 | 0.17 | 0.00 | 1.86e-04 | 1.86e-04 |
+| m07_composite_unsym | 2082 | 61591 | 0.84 | 3.72 | 1.78e-04 | 1.42e-04 |
+| m6a_gmsh_c3d10_tension | 33 | 174 | 0.33 | 0.02 | 4.62e-05 | 4.67e-05 |
+| m6c_gmsh_c3d20r_bending | 133 | 576 | 0.29 | 0.04 | 2.67e-05 | 2.70e-05 |
+| m6o_midsurface_s8r | 103 | 2408 | 0.29 | 0.73 | 2.57e-08 | 2.84e-08 |
+| m6p_gmsh_nafems_le1_cps8 | 51 | 628 | 0.37 | 0.16 | 1.10e-05 | 1.12e-05 |
+| n03_nafems_le10 | 56 | 322 | 0.34 | 0.14 | 8.59e-10 | 9.34e-10 |
+
+(`tGPU`/`tCPU` are total subprocess wall times; `md = max|a-b| / max|a|` over the
+numbers printed in the `.dat`, so it mixes residual stopping-point differences and
+printing noise; the exact accuracy gate is the closed-form bar check above.  Both
+sweeps passed 14 OK / 1 SKIP with identical GPU iteration counts; `relres` agreed to
+the printed digits except m07 (`9.695e-9` cfd-1 vs `9.376e-9` ar-w01, both below
+tolerance).)
+
+### Fleet validation (bar ladder, Windows + Linux, NVIDIA + AMD)
+
+Same freshly built MinGW binary (hash `EB66FCFC664CE410` on ar-w01/ar-w05; identical
+binary deployed to every Windows host) and the Linux/gcc build on cfd-1/cfd-2.
+`CCX_GPU_AMG=1`, `OMP_NUM_THREADS=4`.  Every host produced **identical iteration
+counts and residual** (k4 48 / 9.887e-9, k10 59 / 7.796e-9, k20 81 / 8.688e-9, cfd-1
+k20 8.687e-9) and every copied-back `.dat` matched the closed-form reference to the
+print floor (k4 `1.7486884873144747e-07`, k10 `1.498875847115948e-07`, k20
+`1.7486884873144747e-07`).
+
+Solve times are in ms (`host_setup / upload+setup / solve`); hosts are shared with
+other users' GPU workloads, so absolute host-side times in particular move run to run:
+
+| host / GPU (OpenCL) | k4 | k10 | k20 |
+|---|---|---|---|
+| cfd-1, RTX 3060 12 GB (Linux, CUDA 3.0) | 8.4 / 2.1 / 21.9 | 81.6 / 54.3 / 168.0 | 624 / 480 / 1573 |
+| cfd-2, RTX 3060 12 GB (Linux, CUDA 3.0) | 8.8 / 2.0 / 26.2 | 67.1 / 62.9 / 196.2 | AMG hierarchy built; GPU alloc failed with co-tenant llama-server holding 10.5/12 GB -> fell back to block PCG |
+| ar-w01, RTX 5070 (Windows, CUDA 3.0) | 9.6 / 2.6 / 16.7 | 34.7 / 15.4 / 83.3 | 196 / 98 / 723 |
+| ar-w04, RX 7700 XT gfx1101 | 14.1 / 7.0 / 43.8 | 53.6 / 37.8 / 153.7 | 268 / 720 / 1413 |
+| ar-w05, RX 6600 gfx1032 | 14.1 / 7.9 / 26.8 | 50.6 / 47.0 / 232.8 | 252 / 327 / 2216 (repeat 338 / 349 / 2224) |
+| ar-w06, RX 6600 gfx1032 | 14.2 / 4.0 / 32.0 | 50.9 / 153.5 / 2541 | 261 / 1105 / 10731 |
+| ar-w03, RX 6500 XT gfx1034 | 16.9 / 12.4 / 27.2 | 63.4 / 131.9 / 10225 | 401 / 1693 / 114172 (outlier; GPU/host contention) |
+| aeroriver01, RX 460 "Baffin" | 32.9 / 10.6 / 117.5 | 130.7 / 71.7 / 725.8 | 699 / 538 / 7019 |
+
+Notes:
+- All three rungs verified end-to-end by copying the `.dat` back and running
+  `m8lib.check_bar` on ar-w01, ar-w04, ar-w05, ar-w06, ar-w03, aeroriver01 and cfd-1;
+  cfd-2 k4/k10 verified the same way (k20 on cfd-2 fell back because the co-tenant
+  llama-server held 10.5 GB of the 12 GB card, leaving 1.34 GB free).
+- ar-w03 is consistently the slowest card (RX 6500 XT); its k10/k20 times are dominated
+  by contention, but its results are bit-for-bit the same iteration counts and `.dat`
+  closed-form errors.  ar-w06's k10/k20 runs also hit co-tenant GPU load (the machine
+  has a `ugraf` session using ~3.2 GB); earlier k4 was normal.
+- ar-w02, ar-w07 were unreachable during this validation (LAN/VPN state unchanged).
+- Cross-vendor/cross-OS consistency of iteration count and closed-form error is the
+  key result: the UA-AMG algorithm is deterministic and not sensitive to the OpenCL
+  implementation's rounding, and falls back cleanly when VRAM/GPU resources are
+  unavailable.
 
 ## Optimization study (round 3, 2026-12-18): repeated calls, loads, loops and waits
 
