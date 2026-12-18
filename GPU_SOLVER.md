@@ -11,6 +11,7 @@ the CPU fallback.  The design follows the AeroRiver GPU CFD solver (`gpucfd`, en
 | Block / sliced ELL storage with coalesced warp reads | Default: **3x3 node-block SELL-32 (BSR)** -- one slot per FE node pair, dense 3x3 block stored in nine planes so every warp load is a contiguous 32-lane read; built directly from CalculiX's column storage (no eq-CSR in host memory); fallback: scalar SELL-32 (`CCX_GPU_BLOCK=0`, or non-mechanical equation sets) |
 | Fused memory passes, all scalars on the device, host sync only every N iterations | `k_bpap64` (block SpMV + p.y in one pass), `k_xr` (x/r update + r.r), scalar state in a 5-double device array, read back every `CCX_GPU_BATCH` (16) iterations; non-blocking uploads; all kernel arguments set once per solve (not inside the CG loop) |
 | Measured, not assumed, precision policy | Default **float64** matrix values and vectors.  `CCX_GPU_FP32=1` (scalar layout only) gives float32 matrix values with float64 unknowns/residual; its measured error on FEM stiffness matrices is reported below and is why float64 is the default |
+| Cheap global preconditioner | Default on the block path: additive SPD low-rank coarse preconditioner from the 6 physical rigid-body modes in scaled coordinates, `z = r + Q K^{-1} Q^T r` (`Q` stored float32, orthonormalised; `K = Q^T A_s Q` computed on the GPU by 6 block SpMVs and Cholesky-inverted; any failure or `CCX_GPU_COARSE=0` leaves plain PCG untouched) |
 | Fallback rather than a silent wrong answer | No OpenCL device / fp64 missing / kernel build failure / allocation failure / non-convergence or breakdown -> OpenMP CSR CG fallback |
 
 The previous CUDA PTX path (`nvcuda.dll`, `sm_75`) was removed: it could only run on a
@@ -28,6 +29,7 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 |---|---|---|
 | `CCX_NO_GPU=1` | off | force the OpenMP CSR CG fallback |
 | `CCX_GPU_BLOCK=0` | on | disable the 3x3 node-block path, use the scalar SELL-32 path |
+| `CCX_GPU_COARSE=0` | on (block path) | disable the rigid-body-mode coarse preconditioner (plain block PCG, for A/B) |
 | `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64) |
 | `CCX_GPU_MAXIT=n` | `100000` | iteration cap before the CPU fallback is used |
 | `CCX_GPU_BATCH=n` | `16` | iterations between host convergence checks |
@@ -36,7 +38,8 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | `CCX_GPU_VERBOSE=1` | off | print the residual of every batch |
 
 The block path needs the mechanical equation numbering (`nactdof`, `nk`, `mt` passed to
-`preiter` from `linstatic.c`, `nonlingeo.c`).  Every equation must map onto one of the
+`preiter` from `linstatic.c`, `nonlingeo.c`, together with the node coordinate array `co`
+used to build the rigid-body modes).  Every equation must map onto one of the
 three mechanical dofs (x, y, z) of a node and no higher dof may be active; otherwise --
 e.g. coupled thermal or electromagnetic systems, or any caller without node information
 -- the solver falls back to the scalar SELL-32 path, and if that is not usable to the
@@ -109,6 +112,36 @@ Note: ar-w04 was later measured while a co-tenant process held 10.7 GB of its 12
 VRAM; the 1.6 GB block matrix then spills and the solve takes 112 s.  The solver has no
 VRAM gate yet; if the card is shared, the scalar path (`CCX_GPU_BLOCK=0`) or CPU
 fallback is the safer choice there.
+
+### Rigid-body-mode coarse preconditioner (2026-12-18)
+
+The block path enables an additive SPD coarse preconditioner by default: the 6 physical
+rigid-body modes (3 translations, 3 rotations about the node centroid) mapped into the
+scaled coordinates `x = D^{-1} u`, orthonormalised (zero on constrained/MPC dofs), stored
+as six float32 vectors `Q`; `K = Q^T A_s Q` is computed from the rounded `Q` with six
+block SpMVs on the already-uploaded GPU matrix and inverted with a 6x6 Cholesky (failure
+disables the coarse correction).  PCG applies `z = r + Q K^{-1} Q^T r`, which costs two
+extra float32 vector reads (~3.2 % of nominal bytes per iteration) but cuts iterations
+~20 %, so the total bytes moved per solve drops ~18 %.  `CCX_GPU_COARSE=0` removes it
+for A/B comparisons.
+
+| card / deck | iters plain -> coarse | solve plain -> coarse | total wall plain -> coarse | closed-form error |
+|---|---|---|---|---|
+| RTX 3060 cfd-1, k=20 | 2768 -> 2192 (-20.8 %) | 15309 -> 12704 ms (-17.0 %) | 23.01 -> 20.68 s | 1.7486884873e-7 (print floor, unchanged) |
+| RTX 3060 cfd-1, k=10 | 1376 -> 1104 (-19.8 %) | 1003-1024 -> 853 ms | 2.2-2.3 -> 1.86 s | 1.4988758471e-7 (unchanged) |
+| RTX 3060 cfd-1, k=4 | 576 -> 464 (-19.4 %) | 56.0 -> 48.6 ms | 0.23 -> 0.18 s | 1.75e-7 (print floor) |
+| RX 6600 ar-w02, k=4 | 576 -> 464 | 37.3 -> 27.4 ms | 0.74 -> 0.89 s* | 1.7486884873e-7 |
+| RX 7700 XT ar-w04, k=4 | 576 -> 464 | 38.0 -> 29.0 ms | 0.52 -> 0.66 s* | 1.7486884873e-7 |
+| RTX 3050 laptop, k=10 | 1376 -> 1104 | 2591.6 -> 2162.3 ms | 3.82 -> 3.59 s | 1.50e-7 |
+
+(* The Radeon wall times include Windows process startup/JIT, which varies by a few
+tenths of a second; the k=4 solve itself drops 24-27 %.)
+
+`multi_test.py` all 13 decks still OK with the coarse path, with lower iteration counts
+on the larger cases (composite 69,648 -> 55,424, S8R 3,856 -> 3,152, NAFEMS LE10
+560 -> 448, C3D10 688 -> 544, CPS8 832 -> 672, gravity 192 -> 96; patches 16 -> 16).
+The tiny axisymmetric `m05_lame_cax8` deck goes 32 -> 48 iterations (wall time still
+sub-millisecond solve; acceptable for a tiny 2D problem).
 
 Small rungs on the Radeons (block path):
 
@@ -188,6 +221,38 @@ bytes per iteration, iterations, bandwidth efficiency, and setup.
 | Padded block slots | 3.4 % at k=20, 6.7 % at k=10, 11.2 % at k=6 | accepted |
 | Assembly AMG (node-block UA K-cycle; smoothed aggregation + rigid modes; SSOR; ILU(0); Chebyshev) | on the k=4 dump: diagonal CG 564 iters; pyamg SA+rigid+GS 144; own SA V-cycle 269; UA K-cycle stalled at relres 2e-3/300; SSOR 935; ILU(0) >3000; Chebyshev 71-155 iters at equal SpMV count | not used: V-cycle costs 3-5 SpMV-equivalents, and the elasticity spectrum (25 % of modes below lambda=0.8 of 5.7) defeats the cheap aggregation variants |
 
+## Byte-per-iteration investigation (round 4, 2026-12-18)
+
+Question: how can the block solver move fewer bytes per iteration (or per solve) without
+losing the print-floor accuracy?  Baseline k=20 nominal traffic per iteration is
+**1.571 GB**: matrix values 19.8M slots x 72 B = 1.425 GB (90.7 %), neighbour indices
+79.2 MB (5.0 %), vector passes 66.4 MB (4.2 %); the 19.8M neighbour gathers request
+another ~475 MB of p reads that are mostly served by cache (measured 284 GB/s effective
+against a 334 GB/s float64 triad).  Options investigated quantitatively:
+
+| option | measurement | verdict |
+|---|---|---|
+| **Exploit numerical zeros inside 3x3 blocks** | 23.5 % of block entries are < 1e-12 x block max (assembly cancellation in C3D20R; dropping them changes the k=4 direct solution by only 2.1e-10 and CG 564 -> 563 iters).  But storing the remaining 76.5 % scalars in SELL costs 12 B/nonzero vs 8.44 B/entry in the dense block (index overhead kills it).  Per-slice-position union-mask planes hold on average only 8.13-8.29 of 9 planes (k=6/k=4), i.e. <= 8-10 % value-byte saving, with variable-plane schedules; splitting dense/sparse classes grows SELL padding (`upper+lower` slots = 1.06-1.07 x full at k=4/k=6) | **not implemented**: complexity vs <= ~8-10 % nominal bytes (and no gain when blocks are dense, e.g. tets) |
+| **Mantissa truncation / 6- or 7-byte values** | dropping 4/8/12/16/20/24 low mantissa bits of the scaled matrix gives k=4 solution error 1.4e-10 / 1.9e-8 / 6.2e-7 / 1.0e-5 / 1.1e-4 / 9.3e-4.  Accuracy budget needs >= 44 mantissa bits (drop <= 8), i.e. 56 bits = 7 bytes per value; 48-bit storage (36-bit mantissa) is 1e-5 too inaccurate.  7-byte packing saves at most 12 % of value bytes with unaligned/bit-unpack overhead and extra ALU (FP64 is already ~40 % of peak on RTX 3060) | **rejected** |
+| **Symmetric half-storage** (store each upper 3x3 block once, scatter its transpose contribution into a lower-SELL buffer `T`, then reduce `T`) | halves the 1.425 GB value traffic to ~0.72 GB but adds `T` write + read (24 B each per undirected edge, ~0.47 GB) plus a split lower-layout/padding and a second SpMV-style kernel; lower/upper split slots are 1.06-1.07 x full layout.  Net estimated matrix-proxy saving only ~10-14 % (and scatter writes of `T` risk coalescing loss up to 2x on random lanes) | **not implemented** (higher risk, smaller gain than the coarse preconditioner) |
+| **Index compression (16-bit neighbour id/delta)** | 2 B/slot = 2.6 % of nominal bytes; absolute 16-bit fits only up to nk=65,535 (k<=10), delta form scales with node bandwidth (k=6 max delta 8,553) and needs a spatial reordering to stay in int16 at k=12+ | **rejected** for now (<= 2.5 % bytes; needs row permutation) |
+| **Padded-4 vector stride** | earlier round: k=10 2707 vs 2592 ms (+4.4 %) on RTX 3050 | **rejected** (round 3) |
+| **Block-Jacobi preconditioner** | earlier round: k=4 562 vs 564, k=6 825 vs 829 iters (~0.5 %) | **rejected** (round 3) |
+| **Rigid-body-mode additive coarse preconditioner** | Python prototype on dump matrices: k=4 CG 564 -> 451 iters (-20 %), k=6 829 -> 668 (-19.4 %); 3 translations only 513/753; `K = diag` 472/686; `K = I` 554/816; 9 or 12 modes (adding affine strains) gave no further gain (451/445, 668/657).  On GPU: +2 float32 Q reads = +3.2 % bytes/iter, **-20.8 % iterations => total nominal bytes moved per k=20 solve 4.35 TB -> 3.55 TB (-18.2 %)**, solve time 15.31 -> 12.70 s (-17.0 %), closed-form error unchanged | **adopted as default** (`CCX_GPU_COARSE=0` disables) |
+
+Implementation notes for the coarse preconditioner (`src/gpu_solver.c`):
+`build_rigid_modes` builds the 6 modes in scaled coordinates (`x = D^{-1} u`, zero on
+constrained/MPC dofs), orthonormalises and float32-rounds them; `solve_cg_opencl_block`
+computes `K = Q^T A_s Q` with six `k_bpap64` passes on the uploaded block matrix and
+inverts it with `cholesky_inv6`; `k_init_c` / `k_xr_c` / `k_fin_alpha_c` / `k_fin_rr_c`
+/ `k_fin_init_c` / `k_pz_c` implement PCG with 7 scalar reductions (r.r + six Q^T r
+components) per iteration using a 7-plane shared-memory tree (`__local double sh[7*WG]`,
+8 barriers total instead of 7 sequential 8-barrier reductions), with the 6 Q loads and
+6x6 `K^{-1} w` product fully unrolled to avoid private-array spills.  The first version
+used private `double[7]` arrays and sequential reductions and cost +13.6 % time per
+iteration (6.28 ms/iter); the unrolled/parallel-reduction kernels cost +4.8 % time per
+iteration for +3.2 % bytes (5.80 ms/iter), giving the full 17 % solve win.
+
 ## Optimization study (round 3, 2026-12-18): repeated calls, loads, loops and waits
 
 Code audit of `src/gpu_solver.c` + host-side builder, measured without changing
@@ -240,8 +305,8 @@ Candidate further work (not implemented):
   block-SELL builder from `ad/au/icol/irow`, scalar SELL-32 builder and OpenMP CSR CG
   as fallbacks, block solver, scalar solver).
 - `src/preiter.c`, `src/linstatic.c`, `src/nonlingeo.c`, `src/electromagnetics.c`,
-  `src/CalculiX.h` -- pass `nactdof, nk, mt` through `preiter` to the solver
-  (electromagnetics passes NULL/0/0 -> scalar or CPU path).
+  `src/CalculiX.h` -- pass `nactdof, nk, mt, co` through `preiter` to the solver
+  (electromagnetics passes NULL/0/0/NULL -> scalar or CPU path).
 
 ## Known limits
 

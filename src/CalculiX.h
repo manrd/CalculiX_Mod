@@ -3666,7 +3666,7 @@ void FORTRAN(prefilter,(double *co,ITG *nodedesi,ITG *ndesi,double *xo,
 
 void preiter(double *ad,double **aup,double *b,ITG **icolp,ITG **irowp,
              ITG *neq,ITG *nzs,ITG *isolver,ITG *iperturb,
-             const ITG *nactdof,ITG nk,ITG mt);
+             const ITG *nactdof,ITG nk,ITG mt,const double *co);
  
 void FORTRAN(prepackaging,(double *co,double *xo,double *yo,double *zo,
 			   double *x,double *y,double *z,ITG *nx,ITG *ny,

@@ -129,13 +129,17 @@ static void *ocl_get_sym(void *lib, const char *name) {
 #define VEC_STRIDE 3  /* doubles per node in block CG vectors (3 = x,y,z packed; 4 pads to 32 B) */
 #endif
 #define OCL_STATE_N 5
+#define OCL_STATE_C 12  /* coarse-preconditioned block layout: + q[6], rz */
 
-/* device-side scalar state layout (double[5]) */
+/* device-side scalar state layout (double[5] plain; double[12] with rigid-mode coarse preconditioner) */
 #define ST_ALPHA 0
 #define ST_BETA  1
 #define ST_RR    2
 #define ST_PY    3
 #define ST_BNORM 4
+#define ST_Q0    5
+#define ST_RZ    11
+#define COARSE_NQ 6
 
 /* =====================================================================================
    OpenCL kernel source (runtime compiled)
@@ -301,6 +305,166 @@ static const char *ocl_kernel_src =
 "  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
 "  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
 "  if (l == 0) part[get_group_id(0)] = sh[0];\n"
+"}\n"
+"\n"
+"/* ===== coarse-preconditioned (rigid-body modes) block CG kernels ===== */\n"
+"#define NQ 6\n"
+"#define S_ALPHA 0\n#define S_BETA 1\n#define S_RR 2\n#define S_PY 3\n#define S_BNORM 4\n#define S_Q 5\n#define S_RZ 11\n"
+"__kernel void k_init_c(int n, int ng, __global double *x, __global const double *r, __global double *p,\n"
+"                       __global const float *Q, __global double *part) {\n"
+"  __local double sh[7 * WG];\n"
+"  int i = get_global_id(0), l = get_local_id(0);\n"
+"  double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0, v6 = 0.0;\n"
+"  if (i < n) {\n"
+"    double ri = r[i]; x[i] = 0.0; p[i] = ri; v0 = ri * ri;\n"
+"    v1 = (double)Q[i] * ri;\n"
+"    v2 = (double)Q[n + i] * ri;\n"
+"    v3 = (double)Q[2 * n + i] * ri;\n"
+"    v4 = (double)Q[3 * n + i] * ri;\n"
+"    v5 = (double)Q[4 * n + i] * ri;\n"
+"    v6 = (double)Q[5 * n + i] * ri;\n"
+"  }\n"
+"  sh[l] = v0; sh[WG + l] = v1; sh[2 * WG + l] = v2; sh[3 * WG + l] = v3;\n"
+"  sh[4 * WG + l] = v4; sh[5 * WG + l] = v5; sh[6 * WG + l] = v6;\n"
+"  barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) {\n"
+"    if (l < st) {\n"
+"      sh[l] += sh[l + st]; sh[WG + l] += sh[WG + l + st]; sh[2 * WG + l] += sh[2 * WG + l + st];\n"
+"      sh[3 * WG + l] += sh[3 * WG + l + st]; sh[4 * WG + l] += sh[4 * WG + l + st];\n"
+"      sh[5 * WG + l] += sh[5 * WG + l + st]; sh[6 * WG + l] += sh[6 * WG + l + st];\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (l == 0) {\n"
+"    int g = get_group_id(0);\n"
+"    part[g] = sh[0]; part[ng + g] = sh[WG]; part[2 * ng + g] = sh[2 * WG];\n"
+"    part[3 * ng + g] = sh[3 * WG]; part[4 * ng + g] = sh[4 * WG];\n"
+"    part[5 * ng + g] = sh[5 * WG]; part[6 * ng + g] = sh[6 * WG];\n"
+"  }\n"
+"}\n"
+"__kernel void k_xr_c(int n, int ng, __global const double *s, __global double *x, __global double *r,\n"
+"                     __global const double *p, __global const double *y, __global const float *Q,\n"
+"                     __global double *part) {\n"
+"  __local double sh[7 * WG];\n"
+"  int i = get_global_id(0), l = get_local_id(0);\n"
+"  double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0, v6 = 0.0;\n"
+"  if (i < n) {\n"
+"    double a = s[S_ALPHA];\n"
+"    double ri = r[i] - a * y[i];\n"
+"    x[i] += a * p[i];\n"
+"    r[i] = ri; v0 = ri * ri;\n"
+"    v1 = (double)Q[i] * ri;\n"
+"    v2 = (double)Q[n + i] * ri;\n"
+"    v3 = (double)Q[2 * n + i] * ri;\n"
+"    v4 = (double)Q[3 * n + i] * ri;\n"
+"    v5 = (double)Q[4 * n + i] * ri;\n"
+"    v6 = (double)Q[5 * n + i] * ri;\n"
+"  }\n"
+"  sh[l] = v0; sh[WG + l] = v1; sh[2 * WG + l] = v2; sh[3 * WG + l] = v3;\n"
+"  sh[4 * WG + l] = v4; sh[5 * WG + l] = v5; sh[6 * WG + l] = v6;\n"
+"  barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) {\n"
+"    if (l < st) {\n"
+"      sh[l] += sh[l + st]; sh[WG + l] += sh[WG + l + st]; sh[2 * WG + l] += sh[2 * WG + l + st];\n"
+"      sh[3 * WG + l] += sh[3 * WG + l + st]; sh[4 * WG + l] += sh[4 * WG + l + st];\n"
+"      sh[5 * WG + l] += sh[5 * WG + l + st]; sh[6 * WG + l] += sh[6 * WG + l + st];\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (l == 0) {\n"
+"    int g = get_group_id(0);\n"
+"    part[g] = sh[0]; part[ng + g] = sh[WG]; part[2 * ng + g] = sh[2 * WG];\n"
+"    part[3 * ng + g] = sh[3 * WG]; part[4 * ng + g] = sh[4 * WG];\n"
+"    part[5 * ng + g] = sh[5 * WG]; part[6 * ng + g] = sh[6 * WG];\n"
+"  }\n"
+"}\n"
+"__kernel void k_pz_c(int n, __global const double *s, __global const double *r, __global double *p,\n"
+"                     __global const float *Q) {\n"
+"  int i = get_global_id(0); if (i >= n) return;\n"
+"  double v = r[i] + s[S_BETA] * p[i];\n"
+"  v += (double)Q[i] * s[S_Q] + (double)Q[n + i] * s[S_Q + 1] + (double)Q[2 * n + i] * s[S_Q + 2];\n"
+"  v += (double)Q[3 * n + i] * s[S_Q + 3] + (double)Q[4 * n + i] * s[S_Q + 4] + (double)Q[5 * n + i] * s[S_Q + 5];\n"
+"  p[i] = v;\n"
+"}\n"
+"__kernel void k_fin_alpha_c(int ng, __global const double *part, __global double *s) {\n"
+"  __local double sh[WG];\n"
+"  int l = get_local_id(0); double t = 0.0;\n"
+"  for (int k = l; k < ng; k += WG) t += part[k];\n"
+"  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  if (l == 0) { double py = sh[0]; s[S_PY] = py; s[S_ALPHA] = (py > 0.0) ? s[S_RZ] / py : 0.0; }\n"
+"}\n"
+"__kernel void k_fin_rr_c(int ng, __global const double *part, __global const double *Kinv, __global double *s) {\n"
+"  __local double sh[7 * WG];\n"
+"  int l = get_local_id(0);\n"
+"  double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0, v6 = 0.0;\n"
+"  for (int g = l; g < ng; g += WG) {\n"
+"    v0 += part[g]; v1 += part[ng + g]; v2 += part[2 * ng + g]; v3 += part[3 * ng + g];\n"
+"    v4 += part[4 * ng + g]; v5 += part[5 * ng + g]; v6 += part[6 * ng + g];\n"
+"  }\n"
+"  sh[l] = v0; sh[WG + l] = v1; sh[2 * WG + l] = v2; sh[3 * WG + l] = v3;\n"
+"  sh[4 * WG + l] = v4; sh[5 * WG + l] = v5; sh[6 * WG + l] = v6;\n"
+"  barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) {\n"
+"    if (l < st) {\n"
+"      sh[l] += sh[l + st]; sh[WG + l] += sh[WG + l + st]; sh[2 * WG + l] += sh[2 * WG + l + st];\n"
+"      sh[3 * WG + l] += sh[3 * WG + l + st]; sh[4 * WG + l] += sh[4 * WG + l + st];\n"
+"      sh[5 * WG + l] += sh[5 * WG + l + st]; sh[6 * WG + l] += sh[6 * WG + l + st];\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (l == 0) {\n"
+"    double rr = sh[0];\n"
+"    double w0 = sh[WG], w1 = sh[2 * WG], w2 = sh[3 * WG], w3 = sh[4 * WG], w4 = sh[5 * WG], w5 = sh[6 * WG];\n"
+"    double q0 = Kinv[0] * w0 + Kinv[1] * w1 + Kinv[2] * w2 + Kinv[3] * w3 + Kinv[4] * w4 + Kinv[5] * w5;\n"
+"    double q1 = Kinv[6] * w0 + Kinv[7] * w1 + Kinv[8] * w2 + Kinv[9] * w3 + Kinv[10] * w4 + Kinv[11] * w5;\n"
+"    double q2 = Kinv[12] * w0 + Kinv[13] * w1 + Kinv[14] * w2 + Kinv[15] * w3 + Kinv[16] * w4 + Kinv[17] * w5;\n"
+"    double q3 = Kinv[18] * w0 + Kinv[19] * w1 + Kinv[20] * w2 + Kinv[21] * w3 + Kinv[22] * w4 + Kinv[23] * w5;\n"
+"    double q4 = Kinv[24] * w0 + Kinv[25] * w1 + Kinv[26] * w2 + Kinv[27] * w3 + Kinv[28] * w4 + Kinv[29] * w5;\n"
+"    double q5 = Kinv[30] * w0 + Kinv[31] * w1 + Kinv[32] * w2 + Kinv[33] * w3 + Kinv[34] * w4 + Kinv[35] * w5;\n"
+"    double wq = w0 * q0 + w1 * q1 + w2 * q2 + w3 * q3 + w4 * q4 + w5 * q5;\n"
+"    double rz = rr + wq;\n"
+"    double old = s[S_RZ];\n"
+"    s[S_BETA] = (rz > 0.0 && old > 0.0) ? rz / old : 0.0;\n"
+"    s[S_RR] = rr;\n"
+"    s[S_Q] = q0; s[S_Q + 1] = q1; s[S_Q + 2] = q2; s[S_Q + 3] = q3; s[S_Q + 4] = q4; s[S_Q + 5] = q5;\n"
+"    s[S_RZ] = rz;\n"
+"  }\n"
+"}\n"
+"__kernel void k_fin_init_c(int ng, __global const double *part, __global const double *Kinv, __global double *s) {\n"
+"  __local double sh[7 * WG];\n"
+"  int l = get_local_id(0);\n"
+"  double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0, v6 = 0.0;\n"
+"  for (int g = l; g < ng; g += WG) {\n"
+"    v0 += part[g]; v1 += part[ng + g]; v2 += part[2 * ng + g]; v3 += part[3 * ng + g];\n"
+"    v4 += part[4 * ng + g]; v5 += part[5 * ng + g]; v6 += part[6 * ng + g];\n"
+"  }\n"
+"  sh[l] = v0; sh[WG + l] = v1; sh[2 * WG + l] = v2; sh[3 * WG + l] = v3;\n"
+"  sh[4 * WG + l] = v4; sh[5 * WG + l] = v5; sh[6 * WG + l] = v6;\n"
+"  barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) {\n"
+"    if (l < st) {\n"
+"      sh[l] += sh[l + st]; sh[WG + l] += sh[WG + l + st]; sh[2 * WG + l] += sh[2 * WG + l + st];\n"
+"      sh[3 * WG + l] += sh[3 * WG + l + st]; sh[4 * WG + l] += sh[4 * WG + l + st];\n"
+"      sh[5 * WG + l] += sh[5 * WG + l + st]; sh[6 * WG + l] += sh[6 * WG + l + st];\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (l == 0) {\n"
+"    double rr = sh[0];\n"
+"    double w0 = sh[WG], w1 = sh[2 * WG], w2 = sh[3 * WG], w3 = sh[4 * WG], w4 = sh[5 * WG], w5 = sh[6 * WG];\n"
+"    double q0 = Kinv[0] * w0 + Kinv[1] * w1 + Kinv[2] * w2 + Kinv[3] * w3 + Kinv[4] * w4 + Kinv[5] * w5;\n"
+"    double q1 = Kinv[6] * w0 + Kinv[7] * w1 + Kinv[8] * w2 + Kinv[9] * w3 + Kinv[10] * w4 + Kinv[11] * w5;\n"
+"    double q2 = Kinv[12] * w0 + Kinv[13] * w1 + Kinv[14] * w2 + Kinv[15] * w3 + Kinv[16] * w4 + Kinv[17] * w5;\n"
+"    double q3 = Kinv[18] * w0 + Kinv[19] * w1 + Kinv[20] * w2 + Kinv[21] * w3 + Kinv[22] * w4 + Kinv[23] * w5;\n"
+"    double q4 = Kinv[24] * w0 + Kinv[25] * w1 + Kinv[26] * w2 + Kinv[27] * w3 + Kinv[28] * w4 + Kinv[29] * w5;\n"
+"    double q5 = Kinv[30] * w0 + Kinv[31] * w1 + Kinv[32] * w2 + Kinv[33] * w3 + Kinv[34] * w4 + Kinv[35] * w5;\n"
+"    double wq = w0 * q0 + w1 * q1 + w2 * q2 + w3 * q3 + w4 * q4 + w5 * q5;\n"
+"    double rz = rr + wq;\n"
+"    s[S_ALPHA] = 0.0; s[S_BETA] = 0.0; s[S_RR] = rr; s[S_PY] = 0.0; s[S_BNORM] = sqrt(rr);\n"
+"    s[S_Q] = q0; s[S_Q + 1] = q1; s[S_Q + 2] = q2; s[S_Q + 3] = q3; s[S_Q + 4] = q4; s[S_Q + 5] = q5;\n"
+"    s[S_RZ] = rz;\n"
+"  }\n"
 "}\n";
 
 /* =====================================================================================
@@ -332,6 +496,7 @@ typedef struct {
   cl_command_queue q;
   cl_program prog;
   cl_kernel k_pap64, k_pap32, k_bpap64, k_fin_alpha, k_xr, k_fin_rr, k_pz, k_init, k_fin_init;
+  cl_kernel k_init_c, k_xr_c, k_pz_c, k_fin_alpha_c, k_fin_rr_c, k_fin_init_c;
   char devname[256];
   char devver[128];
   cl_uint cu;
@@ -340,8 +505,10 @@ typedef struct {
   /* persistent device buffers, grown on demand */
   cl_mem d_so, d_sw, d_nbi, d_val64, d_val32;
   cl_mem d_x, d_r, d_p, d_y, d_prr, d_state;
+  cl_mem d_q, d_kinv;
   size_t c_so, c_sw, c_nbi, c_val64, c_val32;
   size_t c_x, c_r, c_p, c_y, c_prr, c_state;
+  size_t c_q, c_kinv;
 } OclState;
 
 static OclState g_ocl = {0};
@@ -462,8 +629,16 @@ static int ocl_init(void) {
   g_ocl.k_pz = g_ocl.p_clCreateKernel(g_ocl.prog, "k_pz", &err);
   g_ocl.k_init = g_ocl.p_clCreateKernel(g_ocl.prog, "k_init", &err);
   g_ocl.k_fin_init = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_init", &err);
+  g_ocl.k_init_c = g_ocl.p_clCreateKernel(g_ocl.prog, "k_init_c", &err);
+  g_ocl.k_xr_c = g_ocl.p_clCreateKernel(g_ocl.prog, "k_xr_c", &err);
+  g_ocl.k_pz_c = g_ocl.p_clCreateKernel(g_ocl.prog, "k_pz_c", &err);
+  g_ocl.k_fin_alpha_c = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_alpha_c", &err);
+  g_ocl.k_fin_rr_c = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_rr_c", &err);
+  g_ocl.k_fin_init_c = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_init_c", &err);
   if (!g_ocl.k_pap64 || !g_ocl.k_pap32 || !g_ocl.k_bpap64 || !g_ocl.k_fin_alpha || !g_ocl.k_xr ||
-      !g_ocl.k_fin_rr || !g_ocl.k_pz || !g_ocl.k_init || !g_ocl.k_fin_init)
+      !g_ocl.k_fin_rr || !g_ocl.k_pz || !g_ocl.k_init || !g_ocl.k_fin_init ||
+      !g_ocl.k_init_c || !g_ocl.k_xr_c || !g_ocl.k_pz_c || !g_ocl.k_fin_alpha_c ||
+      !g_ocl.k_fin_rr_c || !g_ocl.k_fin_init_c)
     return 0;
   g_ocl.state = 1;
   return 1;
@@ -804,6 +979,148 @@ static int make_node_map(const ITG *nactdof, ITG nk, ITG mt, ITG neq,
   }
   if (count != neq) return 0;
   *nfull_out = nfull;
+  return 1;
+}
+
+/* =====================================================================================
+   Rigid-body-mode coarse preconditioner for the block path.
+
+   The plain diagonal-scaled system (As = D A D) converges slowly on elasticity problems
+   because of the near-null rigid-body modes.  Six physical rigid modes (3 translations,
+   3 rotations about the coordinate centroid) mapped into the scaled coordinates
+   x = D^{-1} u, orthonormalised and stored as float32 vectors Q (6 x nvec), define an
+   additive low-rank SPD preconditioner  z = r + Q K^{-1} Q^T r  with K = Q^T As Q.
+   PCG then needs ~20 % fewer iterations at ~3 % extra vector traffic (Q read twice per
+   iteration).  K must be built from the same float32-rounded Q used by the kernels so
+   that the preconditioner stays SPD; it is computed on the GPU with six block SpMVs
+   during setup and inverted with a 6x6 Cholesky (any failure disables the coarse
+   correction and leaves the plain PCG path untouched).
+   ===================================================================================== */
+static double par_dot(const double *a, const double *b, int n, int nthreads) {
+  double s = 0.0;
+  #pragma omp parallel for reduction(+:s) schedule(static) num_threads(nthreads)
+  for (int i = 0; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+
+static void par_sub_mul(double *y, const double *x, double a, int n, int nthreads) {
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (int i = 0; i < n; i++) y[i] -= a * x[i];
+}
+
+static int build_rigid_modes(const double *co, const int *node_eq, const double *d_scale,
+                             int nk, int nthreads, double *Qd, float *Qf, int active[COARSE_NQ]) {
+  if (!co || nk <= 0) return 0;
+  int nvec = nk * VEC_STRIDE;
+  double cx = 0.0, cy = 0.0, cz = 0.0;
+  #pragma omp parallel for reduction(+:cx,cy,cz) schedule(static) num_threads(nthreads)
+  for (int n = 0; n < nk; n++) {
+    cx += co[3 * n]; cy += co[3 * n + 1]; cz += co[3 * n + 2];
+  }
+  cx /= (double)nk; cy /= (double)nk; cz /= (double)nk;
+  memset(Qd, 0, (size_t)COARSE_NQ * (size_t)nvec * sizeof(double));
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (int n = 0; n < nk; n++) {
+    double rx = co[3 * n] - cx, ry = co[3 * n + 1] - cy, rz = co[3 * n + 2] - cz;
+    int base = VEC_STRIDE * n;
+    for (int d = 0; d < 3; d++) {
+      int e1 = node_eq[3 * n + d];
+      if (e1 == 0) continue;              /* constrained / MPC dof: zero in the modes */
+      double inv = 1.0 / d_scale[e1 - 1]; /* x = D^{-1} u */
+      if (d == 0) {
+        Qd[(size_t)0 * nvec + base] = inv;
+        Qd[(size_t)4 * nvec + base] = rz * inv;
+        Qd[(size_t)5 * nvec + base] = -ry * inv;
+      } else if (d == 1) {
+        Qd[(size_t)1 * nvec + base + 1] = inv;
+        Qd[(size_t)3 * nvec + base + 1] = -rz * inv;
+        Qd[(size_t)5 * nvec + base + 1] = rx * inv;
+      } else {
+        Qd[(size_t)2 * nvec + base + 2] = inv;
+        Qd[(size_t)3 * nvec + base + 2] = ry * inv;
+        Qd[(size_t)4 * nvec + base + 2] = -rx * inv;
+      }
+    }
+  }
+  double raw[COARSE_NQ], maxraw = 0.0;
+  for (int m = 0; m < COARSE_NQ; m++) {
+    raw[m] = sqrt(par_dot(Qd + (size_t)m * nvec, Qd + (size_t)m * nvec, nvec, nthreads));
+    if (raw[m] > maxraw) maxraw = raw[m];
+    active[m] = 0;
+  }
+  if (!(maxraw > 0.0)) return 0;
+  int nact = 0;
+  for (int m = 0; m < COARSE_NQ; m++) {
+    double *col = Qd + (size_t)m * nvec;
+    if (raw[m] <= 1e-12 * maxraw) continue; /* degenerate geometry: drop zero modes */
+    double n0 = raw[m] * raw[m];
+    for (int p = 0; p < m; p++) {
+      if (!active[p]) continue;
+      double d = par_dot(col, Qd + (size_t)p * nvec, nvec, nthreads);
+      par_sub_mul(col, Qd + (size_t)p * nvec, d, nvec, nthreads);
+    }
+    double n1 = par_dot(col, col, nvec, nthreads);
+    if (!(n1 > 1e-16 * n0)) { memset(col, 0, (size_t)nvec * sizeof(double)); continue; }
+    double inv = 1.0 / sqrt(n1);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
+    for (int i = 0; i < nvec; i++) col[i] *= inv;
+    active[m] = 1;
+    nact++;
+  }
+  if (nact == 0) return 0;
+  /* kernels consume Q as float32: round now and keep Qd identical to the rounded values */
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (int64_t idx = 0; idx < (int64_t)COARSE_NQ * (int64_t)nvec; idx++) {
+    float f = (float)Qd[idx];
+    Qd[idx] = (double)f;
+    Qf[idx] = f;
+  }
+  return 1;
+}
+
+static int cholesky_inv6(const double *K, const int *active, double *Kinv) {
+  int idx[COARSE_NQ], n = 0;
+  for (int m = 0; m < COARSE_NQ; m++) if (active[m]) idx[n++] = m;
+  for (int i = 0; i < 36; i++) Kinv[i] = 0.0;
+  if (n <= 0) return 0;
+  double maxd = 0.0;
+  for (int i = 0; i < n; i++) {
+    double d = K[idx[i] * COARSE_NQ + idx[i]];
+    if (d > maxd) maxd = d;
+  }
+  if (!(maxd > 0.0)) return 0;
+  double L[COARSE_NQ][COARSE_NQ];
+  for (int i = 0; i < COARSE_NQ; i++) for (int j = 0; j < COARSE_NQ; j++) L[i][j] = 0.0;
+  for (int i = 0; i < n; i++) {
+    for (int j = 0; j <= i; j++) {
+      double s = K[idx[i] * COARSE_NQ + idx[j]];
+      for (int k = 0; k < j; k++) s -= L[i][k] * L[j][k];
+      if (i == j) {
+        if (!(s > 1e-13 * maxd)) return 0;
+        L[i][j] = sqrt(s);
+      } else {
+        L[i][j] = s / L[j][j];
+      }
+    }
+  }
+  double Linv[COARSE_NQ][COARSE_NQ];
+  for (int i = 0; i < COARSE_NQ; i++) for (int j = 0; j < COARSE_NQ; j++) Linv[i][j] = 0.0;
+  for (int i = 0; i < n; i++) {
+    Linv[i][i] = 1.0 / L[i][i];
+    for (int j = 0; j < i; j++) {
+      double s = 0.0;
+      for (int k = j; k < i; k++) s += L[i][k] * Linv[k][j];
+      Linv[i][j] = -s / L[i][i];
+    }
+  }
+  for (int a = 0; a < n; a++) {
+    for (int b = 0; b < n; b++) {
+      double s = 0.0;
+      int i0 = (a > b) ? a : b;
+      for (int i = i0; i < n; i++) s += Linv[i][a] * Linv[i][b];
+      Kinv[idx[a] * COARSE_NQ + idx[b]] = s;
+    }
+  }
   return 1;
 }
 
@@ -1253,7 +1570,8 @@ static int solve_cg_opencl(int n, int nnz, const SellMatrix *S, int use_fp32,
 static int solve_cg_opencl_block(const BlockSell *B, const double *b_full, double *x_full,
                                  double tol, ITG max_iter, int batch,
                                  ITG *out_iter, double *out_rr, int verbose,
-                                 double *t_up_ms, double *t_solve_ms) {
+                                 double *t_up_ms, double *t_solve_ms, int nthreads,
+                                 const double *Qd, const float *Qf, const int *q_active) {
   OclState *o = &g_ocl;
   int nk = B->nk, nfull = B->nfull;
   int nvec = nk * VEC_STRIDE;
@@ -1273,8 +1591,8 @@ static int solve_cg_opencl_block(const BlockSell *B, const double *b_full, doubl
   if (!ocl_ensure_buf(&o->d_r, &o->c_r, vbytes)) return 0;
   if (!ocl_ensure_buf(&o->d_p, &o->c_p, vbytes)) return 0;
   if (!ocl_ensure_buf(&o->d_y, &o->c_y, vbytes)) return 0;
-  if (!ocl_ensure_buf(&o->d_prr, &o->c_prr, (size_t)ngv * sizeof(double))) return 0;
-  if (!ocl_ensure_buf(&o->d_state, &o->c_state, OCL_STATE_N * sizeof(double))) return 0;
+  if (!ocl_ensure_buf(&o->d_prr, &o->c_prr, (size_t)7 * (size_t)ngv * sizeof(double))) return 0;
+  if (!ocl_ensure_buf(&o->d_state, &o->c_state, OCL_STATE_C * sizeof(double))) return 0;
 
   double t0 = ccx_prof_ms();
   /* non-blocking uploads: the in-order queue starts the init kernels only after the copies
@@ -1289,13 +1607,13 @@ static int solve_cg_opencl_block(const BlockSell *B, const double *b_full, doubl
 
   double tol2 = tol * tol;
   int iter = 0;
-  double s[OCL_STATE_N];
+  double s[OCL_STATE_C];
   memset(s, 0, sizeof(s));
   int converged = 0, failed = 0;
   cl_int c_nk = (cl_int)nk, c_nvec = (cl_int)nvec, c_tot = (cl_int)B->tot;
   cl_int c_ngv = (cl_int)ngv, c_ngr = (cl_int)ngr;
 
-  /* all kernel arguments are set once per solve (they never change inside the CG loop) */
+  /* arguments shared by the plain and coarse paths */
   OCL_SETARG(o->k_bpap64, 0, c_nk);
   OCL_SETARG(o->k_bpap64, 1, c_tot);
   OCL_SETARG(o->k_bpap64, 2, o->d_so);
@@ -1305,48 +1623,161 @@ static int solve_cg_opencl_block(const BlockSell *B, const double *b_full, doubl
   OCL_SETARG(o->k_bpap64, 6, o->d_p);
   OCL_SETARG(o->k_bpap64, 7, o->d_y);
   OCL_SETARG(o->k_bpap64, 8, o->d_prr);
-  OCL_SETARG(o->k_fin_alpha, 0, c_ngr);
-  OCL_SETARG(o->k_fin_alpha, 1, o->d_prr);
-  OCL_SETARG(o->k_fin_alpha, 2, o->d_state);
-  OCL_SETARG(o->k_xr, 0, c_nvec);
-  OCL_SETARG(o->k_xr, 1, o->d_state);
-  OCL_SETARG(o->k_xr, 2, o->d_x);
-  OCL_SETARG(o->k_xr, 3, o->d_r);
-  OCL_SETARG(o->k_xr, 4, o->d_p);
-  OCL_SETARG(o->k_xr, 5, o->d_y);
-  OCL_SETARG(o->k_xr, 6, o->d_prr);
-  OCL_SETARG(o->k_fin_rr, 0, c_ngv);
-  OCL_SETARG(o->k_fin_rr, 1, o->d_prr);
-  OCL_SETARG(o->k_fin_rr, 2, o->d_state);
-  OCL_SETARG(o->k_pz, 0, c_nvec);
-  OCL_SETARG(o->k_pz, 1, o->d_state);
-  OCL_SETARG(o->k_pz, 2, o->d_r);
-  OCL_SETARG(o->k_pz, 3, o->d_p);
-  OCL_SETARG(o->k_init, 0, c_nvec);
-  OCL_SETARG(o->k_init, 1, o->d_x);
-  OCL_SETARG(o->k_init, 2, o->d_r);
-  OCL_SETARG(o->k_init, 3, o->d_p);
-  OCL_SETARG(o->k_init, 4, o->d_prr);
-  OCL_SETARG(o->k_fin_init, 0, c_ngv);
-  OCL_SETARG(o->k_fin_init, 1, o->d_prr);
-  OCL_SETARG(o->k_fin_init, 2, o->d_state);
   if (failed) return 0;
 
-  /* init: x = 0, p = r = b; rr = b.b (vector length nvec) */
-  if (o->p_clEnqueueNDRangeKernel(o->q, o->k_init, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
-  if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_init, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  int coarse = 0;
+  double Kinv[COARSE_NQ * COARSE_NQ];
+  if (Qd && Qf && q_active) {
+    /* K = Q^T As Q, computed with the same float32-rounded Q that the kernels use.
+       Six block SpMVs on the already-uploaded matrix; A*Q_col lands in d_y. */
+    double K[COARSE_NQ * COARSE_NQ];
+    for (int i = 0; i < COARSE_NQ * COARSE_NQ; i++) K[i] = 0.0;
+    double *tmp = (double *)malloc((size_t)nvec * sizeof(double));
+    int ok = (tmp != NULL);
+    if (ok) {
+      for (int col = 0; col < COARSE_NQ && ok; col++) {
+        if (!q_active[col]) continue;
+        if (o->p_clEnqueueWriteBuffer(o->q, o->d_p, CL_TRUE, 0, vbytes,
+                                      Qd + (size_t)col * (size_t)nvec, 0, NULL, NULL) != CL_SUCCESS) { ok = 0; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_bpap64, 1, NULL, &gs_r, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { ok = 0; break; }
+        if (o->p_clEnqueueReadBuffer(o->q, o->d_y, CL_TRUE, 0, vbytes, tmp, 0, NULL, NULL) != CL_SUCCESS) { ok = 0; break; }
+        double kcol[COARSE_NQ];
+        for (int a = 0; a < COARSE_NQ; a++) kcol[a] = 0.0;
+        #pragma omp parallel num_threads(nthreads)
+        {
+          double acc[COARSE_NQ];
+          for (int a = 0; a < COARSE_NQ; a++) acc[a] = 0.0;
+          const double *c0 = Qd;
+          const double *c1 = Qd + (size_t)1 * nvec;
+          const double *c2 = Qd + (size_t)2 * nvec;
+          const double *c3 = Qd + (size_t)3 * nvec;
+          const double *c4 = Qd + (size_t)4 * nvec;
+          const double *c5 = Qd + (size_t)5 * nvec;
+          #pragma omp for schedule(static)
+          for (int i = 0; i < nvec; i++) {
+            double t = tmp[i];
+            acc[0] += c0[i] * t; acc[1] += c1[i] * t; acc[2] += c2[i] * t;
+            acc[3] += c3[i] * t; acc[4] += c4[i] * t; acc[5] += c5[i] * t;
+          }
+          #pragma omp critical
+          {
+            for (int a = 0; a < COARSE_NQ; a++) kcol[a] += acc[a];
+          }
+        }
+        for (int a = 0; a < COARSE_NQ; a++) K[a * COARSE_NQ + col] = kcol[a];
+      }
+    }
+    if (tmp) free(tmp);
+    if (ok) {
+      for (int a = 0; a < COARSE_NQ; a++) {
+        for (int b = a + 1; b < COARSE_NQ; b++) {
+          double sym = 0.5 * (K[a * COARSE_NQ + b] + K[b * COARSE_NQ + a]);
+          K[a * COARSE_NQ + b] = sym;
+          K[b * COARSE_NQ + a] = sym;
+        }
+      }
+      if (cholesky_inv6(K, q_active, Kinv) &&
+          ocl_ensure_buf(&o->d_q, &o->c_q, (size_t)COARSE_NQ * (size_t)nvec * sizeof(float)) &&
+          ocl_ensure_buf(&o->d_kinv, &o->c_kinv, 64 * sizeof(double))) {
+        if (o->p_clEnqueueWriteBuffer(o->q, o->d_kinv, CL_FALSE, 0,
+                                      COARSE_NQ * COARSE_NQ * sizeof(double), Kinv, 0, NULL, NULL) == CL_SUCCESS &&
+            o->p_clEnqueueWriteBuffer(o->q, o->d_q, CL_FALSE, 0,
+                                      (size_t)COARSE_NQ * (size_t)nvec * sizeof(float), Qf, 0, NULL, NULL) == CL_SUCCESS) {
+          OCL_SETARG(o->k_fin_alpha_c, 0, c_ngr);
+          OCL_SETARG(o->k_fin_alpha_c, 1, o->d_prr);
+          OCL_SETARG(o->k_fin_alpha_c, 2, o->d_state);
+          OCL_SETARG(o->k_xr_c, 0, c_nvec);
+          OCL_SETARG(o->k_xr_c, 1, c_ngv);
+          OCL_SETARG(o->k_xr_c, 2, o->d_state);
+          OCL_SETARG(o->k_xr_c, 3, o->d_x);
+          OCL_SETARG(o->k_xr_c, 4, o->d_r);
+          OCL_SETARG(o->k_xr_c, 5, o->d_p);
+          OCL_SETARG(o->k_xr_c, 6, o->d_y);
+          OCL_SETARG(o->k_xr_c, 7, o->d_q);
+          OCL_SETARG(o->k_xr_c, 8, o->d_prr);
+          OCL_SETARG(o->k_fin_rr_c, 0, c_ngv);
+          OCL_SETARG(o->k_fin_rr_c, 1, o->d_prr);
+          OCL_SETARG(o->k_fin_rr_c, 2, o->d_kinv);
+          OCL_SETARG(o->k_fin_rr_c, 3, o->d_state);
+          OCL_SETARG(o->k_pz_c, 0, c_nvec);
+          OCL_SETARG(o->k_pz_c, 1, o->d_state);
+          OCL_SETARG(o->k_pz_c, 2, o->d_r);
+          OCL_SETARG(o->k_pz_c, 3, o->d_p);
+          OCL_SETARG(o->k_pz_c, 4, o->d_q);
+          OCL_SETARG(o->k_init_c, 0, c_nvec);
+          OCL_SETARG(o->k_init_c, 1, c_ngv);
+          OCL_SETARG(o->k_init_c, 2, o->d_x);
+          OCL_SETARG(o->k_init_c, 3, o->d_r);
+          OCL_SETARG(o->k_init_c, 4, o->d_p);
+          OCL_SETARG(o->k_init_c, 5, o->d_q);
+          OCL_SETARG(o->k_init_c, 6, o->d_prr);
+          OCL_SETARG(o->k_fin_init_c, 0, c_ngv);
+          OCL_SETARG(o->k_fin_init_c, 1, o->d_prr);
+          OCL_SETARG(o->k_fin_init_c, 2, o->d_kinv);
+          OCL_SETARG(o->k_fin_init_c, 3, o->d_state);
+          if (!failed) coarse = 1;
+        }
+      }
+    }
+  }
+
+  if (!coarse) {
+    /* plain block PCG: identity preconditioner (previous path) */
+    OCL_SETARG(o->k_fin_alpha, 0, c_ngr);
+    OCL_SETARG(o->k_fin_alpha, 1, o->d_prr);
+    OCL_SETARG(o->k_fin_alpha, 2, o->d_state);
+    OCL_SETARG(o->k_xr, 0, c_nvec);
+    OCL_SETARG(o->k_xr, 1, o->d_state);
+    OCL_SETARG(o->k_xr, 2, o->d_x);
+    OCL_SETARG(o->k_xr, 3, o->d_r);
+    OCL_SETARG(o->k_xr, 4, o->d_p);
+    OCL_SETARG(o->k_xr, 5, o->d_y);
+    OCL_SETARG(o->k_xr, 6, o->d_prr);
+    OCL_SETARG(o->k_fin_rr, 0, c_ngv);
+    OCL_SETARG(o->k_fin_rr, 1, o->d_prr);
+    OCL_SETARG(o->k_fin_rr, 2, o->d_state);
+    OCL_SETARG(o->k_pz, 0, c_nvec);
+    OCL_SETARG(o->k_pz, 1, o->d_state);
+    OCL_SETARG(o->k_pz, 2, o->d_r);
+    OCL_SETARG(o->k_pz, 3, o->d_p);
+    OCL_SETARG(o->k_init, 0, c_nvec);
+    OCL_SETARG(o->k_init, 1, o->d_x);
+    OCL_SETARG(o->k_init, 2, o->d_r);
+    OCL_SETARG(o->k_init, 3, o->d_p);
+    OCL_SETARG(o->k_init, 4, o->d_prr);
+    OCL_SETARG(o->k_fin_init, 0, c_ngv);
+    OCL_SETARG(o->k_fin_init, 1, o->d_prr);
+    OCL_SETARG(o->k_fin_init, 2, o->d_state);
+    if (failed) return 0;
+    if (o->p_clEnqueueNDRangeKernel(o->q, o->k_init, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+    if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_init, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  } else {
+    /* coarse preconditioned init: x=0, p=r=b; q0, rz0; then p0 = b + Q q0 */
+    if (failed) return 0;
+    if (o->p_clEnqueueNDRangeKernel(o->q, o->k_init_c, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+    if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_init_c, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+    if (o->p_clEnqueueNDRangeKernel(o->q, o->k_pz_c, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  }
   double t2 = ccx_prof_ms();
 
   while (iter < (int)max_iter && !converged && !failed) {
     int bend = iter + batch;
     if (bend > (int)max_iter) bend = (int)max_iter;
     for (; iter < bend; iter++) {
-      /* y = A p (3x3 blocks) and p.y; alpha; x/r update and r.r; beta; p = r + beta p */
-      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_bpap64, 1, NULL, &gs_r, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
-      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_alpha, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
-      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_xr, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
-      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_rr, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
-      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_pz, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      if (coarse) {
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_bpap64, 1, NULL, &gs_r, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_alpha_c, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_xr_c, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_rr_c, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_pz_c, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      } else {
+        /* y = A p (3x3 blocks) and p.y; alpha; x/r update and r.r; beta; p = r + beta p */
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_bpap64, 1, NULL, &gs_r, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_alpha, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_xr, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_rr, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+        if (o->p_clEnqueueNDRangeKernel(o->q, o->k_pz, 1, NULL, &gs_v, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      }
     }
     if (failed) break;
     if (o->p_clEnqueueReadBuffer(o->q, o->d_state, CL_TRUE, 0, sizeof(s), s, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
@@ -1372,10 +1803,11 @@ static int solve_cg_opencl_block(const BlockSell *B, const double *b_full, doubl
   if (t_solve_ms) *t_solve_ms = (t3 - t2) + (t4 - t3);
   {
     double bytes_iter = (double)B->tot * 76.0 + (double)nvec * 8.0 * 8.0;
+    if (coarse) bytes_iter += (double)nvec * 4.0 * 2.0 * (double)COARSE_NQ;
     double bw = (iter > 0) ? (bytes_iter * iter) / ((t3 - t2) * 1e-3) / 1e9 : 0.0;
-    printf(" OpenCL block-SELL-32 (3x3) CG: nk=%d nfull=%d blocks=%d (slots %d, %.1f%% padded) | iters=%d | "
+    printf(" OpenCL block-SELL-32 (3x3) CG: nk=%d nfull=%d blocks=%d (slots %d, %.1f%% padded) | coarse=%d | iters=%d | "
            "relres=%.3e | upload %.1f ms | solve %.1f ms (%.0f GB/s eff.)\n",
-           nk, nfull, B->nb, B->tot, 100.0 * (B->tot - (double)B->nb) / (double)B->tot, iter,
+           nk, nfull, B->nb, B->tot, 100.0 * (B->tot - (double)B->nb) / (double)B->tot, coarse, iter,
            (s[ST_BNORM] > 0.0) ? sqrt(s[ST_RR]) / s[ST_BNORM] : 0.0, t1 - t0, t3 - t2, bw);
     fflush(stdout);
   }
@@ -1388,7 +1820,8 @@ static int solve_cg_opencl_block(const BlockSell *B, const double *b_full, doubl
 ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
                       const ITG *icol, const ITG *irow, ITG neq, ITG nzs,
                       double *eps, ITG *niter,
-                      const ITG *nactdof, ITG nk, ITG mt) {
+                      const ITG *nactdof, ITG nk, ITG mt,
+                      const double *co) {
   int nthreads = omp_get_max_threads();
   const char *env_omp = getenv("OMP_NUM_THREADS");
   if (env_omp && atoi(env_omp) > 0) nthreads = atoi(env_omp);
@@ -1447,6 +1880,8 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   int use_fp32 = (env_fp32 && atoi(env_fp32) != 0) ? 1 : 0;
   const char *env_verbose = getenv("CCX_GPU_VERBOSE");
   int verbose = (env_verbose && atoi(env_verbose) != 0) ? 1 : 0;
+  const char *env_coarse = getenv("CCX_GPU_COARSE");
+  int allow_coarse = !(env_coarse && atoi(env_coarse) == 0);
   int gpu_printed = 0;
 
   ITG iters_done = 0;
@@ -1489,18 +1924,35 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
           t_setup_end = ccx_prof_ms();
           #pragma omp parallel for schedule(static) num_threads(nthreads)
           for (ITG e = 0; e < neq; e++) b_full[VEC_STRIDE * (eq_node[e] - 1) + eq_dir[e]] = b_scaled[e];
+          double *Qd = NULL;
+          float *Qf = NULL;
+          int q_active[COARSE_NQ];
+          memset(q_active, 0, sizeof(q_active));
+          if (allow_coarse && co) {
+            Qd = (double *)malloc((size_t)COARSE_NQ * (size_t)nvec * sizeof(double));
+            Qf = (float *)malloc((size_t)COARSE_NQ * (size_t)nvec * sizeof(float));
+            if (!Qd || !Qf || !build_rigid_modes(co, node_eq, d_scale, (int)nk, nthreads, Qd, Qf, q_active)) {
+              if (Qd) free(Qd);
+              if (Qf) free(Qf);
+              Qd = NULL; Qf = NULL;
+              memset(q_active, 0, sizeof(q_active));
+            }
+          }
           if (!gpu_printed) {
             printf(" Solving the system of equations using the OpenCL GPU float64 block-SELL-32 (3x3 node-block) CG solver (%s)\n", g_ocl.devname);
             fflush(stdout);
             gpu_printed = 1;
           }
           gpu_result = solve_cg_opencl_block(&B, b_full, x_full, tol, max_iter, batch,
-                                             &iters_done, &rr_final, verbose, &t_up, &t_solve);
+                                             &iters_done, &rr_final, verbose, &t_up, &t_solve,
+                                             nthreads, Qd, Qf, q_active);
           if (gpu_result == 1) {
             block_done = 1;
             #pragma omp parallel for schedule(static) num_threads(nthreads)
             for (ITG e = 0; e < neq; e++) b[e] = x_full[VEC_STRIDE * (eq_node[e] - 1) + eq_dir[e]] * d_scale[e];
           }
+          if (Qd) free(Qd);
+          if (Qf) free(Qf);
           free_block_sell(&B);
         }
         SFREE(b_full);

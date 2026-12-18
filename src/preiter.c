@@ -24,11 +24,12 @@
 extern ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
                              const ITG *icol, const ITG *irow, ITG neq, ITG nzs,
                              double *eps, ITG *niter,
-                             const ITG *nactdof, ITG nk, ITG mt);
+                             const ITG *nactdof, ITG nk, ITG mt,
+                             const double *co);
 
 void preiter(double *ad, double **aup, double *b, ITG **icolp, ITG **irowp, 
 	     ITG *neq, ITG *nzs, ITG *isolver, ITG *iperturb,
-	     const ITG *nactdof, ITG nk, ITG mt){
+	     const ITG *nactdof, ITG nk, ITG mt, const double *co){
   
   ITG precFlg,niter=5000000,ndim,i,j,k,ier,*icol=NULL,*irow=NULL,
     *irow_save=NULL,*icol_save=NULL;
@@ -49,7 +50,7 @@ void preiter(double *ad, double **aup, double *b, ITG **icolp, ITG **irowp,
   if(*isolver==2){
     double _t_re0 = ccx_prof_ms();
     ier = ccx_fast_cg_solve(ad, au, b, icol, irow, *neq, *nzs, &eps, &niter,
-                            nactdof, nk, mt);
+                            nactdof, nk, mt, co);
     double _t_cg1 = ccx_prof_ms();
     CCX_PROF_LOG("preiter: rearrange_sort=%.2f ms, cgsolver=%.2f ms [niter=%d, precFlg=0]",
                  0.0, _t_cg1 - _t_re0, (int)niter);

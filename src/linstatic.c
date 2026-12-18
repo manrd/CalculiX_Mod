@@ -682,7 +682,7 @@ void linstatic(double *co,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
 	printf(" *ERROR in nonlingeo: the iterative solver cannot be used for asymmetric matrices\n\n");
 	FORTRAN(stop,());
       }
-      preiter(ad,&au,b,&icol,&irow,neq,nzs,isolver,iperturb,nactdof,*nk,mt);
+      preiter(ad,&au,b,&icol,&irow,neq,nzs,isolver,iperturb,nactdof,*nk,mt,co);
     }
     else if(*isolver==4){
 #ifdef SGI

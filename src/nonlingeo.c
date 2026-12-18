@@ -1363,7 +1363,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
 #endif
       }
       else if((*isolver==2)||(*isolver==3)){
-	preiter(ad,&au,b,&icol,&irow,&neq[0],&nzs[0],isolver,iperturb,nactdof,*nk,mt);
+	preiter(ad,&au,b,&icol,&irow,&neq[0],&nzs[0],isolver,iperturb,nactdof,*nk,mt,co);
       }
       else if(*isolver==4){
 #ifdef SGI
@@ -3066,7 +3066,7 @@ void nonlingeo(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,char **lakonp,
 	    isiz=neq[1];cpypardou(b,sol,&isiz,&num_cpus);
 	    SFREE(rgwk);SFREE(igwk);SFREE(rwork);SFREE(sol);
 	  }else{
-	    preiter(ad,&au,b,&icol,&irow,&neq[1],&nzs[1],isolver,iperturb,nactdof,*nk,mt);
+	    preiter(ad,&au,b,&icol,&irow,&neq[1],&nzs[1],isolver,iperturb,nactdof,*nk,mt,co);
 	  }
 	}
 	else if(*isolver==4){
