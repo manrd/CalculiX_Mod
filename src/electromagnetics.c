@@ -562,7 +562,7 @@ void electromagnetics(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,
 #endif
   }
   else if((*isolver==2)||(*isolver==3)){
-    preiter(ad,&au,b,&icol,&irow,&neq[1],&nzs[1],isolver,iperturb);
+    preiter(ad,&au,b,&icol,&irow,&neq[1],&nzs[1],isolver,iperturb,NULL,0,0);
   }
   else if(*isolver==4){
 #ifdef SGI
@@ -1331,7 +1331,7 @@ void electromagnetics(double **cop,ITG *nk,ITG **konp,ITG **ipkonp,
 	  printf(" *ERROR in electromagnetics: the iterative solver cannot be used for asymmetric matrices\n\n");
 	  FORTRAN(stop,());
 	}
-	preiter(ad,&au,b,&icol,&irow,&neq[1],&nzs[1],isolver,iperturb);
+	preiter(ad,&au,b,&icol,&irow,&neq[1],&nzs[1],isolver,iperturb,NULL,0,0);
       }
       else if(*isolver==4){
 #ifdef SGI

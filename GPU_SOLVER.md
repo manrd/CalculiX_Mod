@@ -1,6 +1,6 @@
 # OpenCL GPU iterative solver (`src/gpu_solver.c`)
 
-`SOLVER=ITERATIVE SCALING` on `*STATIC` (the `isolver == 2` path in `preiter.c`) is now
+`SOLVER=ITERATIVE SCALING` on `*STATIC` (the `isolver == 2` path in `preiter.c`) is
 solved by a portable OpenCL CG kernel on the GPU, with the previous OpenMP CSR CG as
 the CPU fallback.  The design follows the AeroRiver GPU CFD solver (`gpucfd`, engine v9):
 
@@ -8,9 +8,9 @@ the CPU fallback.  The design follows the AeroRiver GPU CFD solver (`gpucfd`, en
 |---|---|
 | Plain OpenCL 1.2, runtime loaded, one code path for AMD and NVIDIA | `OpenCL.dll` / `libOpenCL.so.1` resolved at runtime with `LoadLibrary`/`dlopen`; kernels embedded as a source string and JIT-compiled on the device; no build-time OpenCL dependency |
 | Symmetric diagonal scaling of the operator | `A_scaled = D A D`, `D = diag(1/sqrt(abs(a_ii)))` (identical to the legacy scaling) |
-| SELL-32 sliced-ELL storage, column-major in the slice, slot 0 = diagonal | SELL-32 (`src/gpu_solver.c: build_sell32`); column index/self map `nbi` shared between precisions |
-| Fused memory passes, all scalars on the device, host sync only every N iterations | `k_pap` (SpMV + p.y in one pass), `k_xr` (x/r update + r.r + max|r|), scalar state in an 8-double device array, read back every `CCX_GPU_BATCH` (16) iterations |
-| Measured, not assumed, precision policy | Default **float64** matrix values and vectors.  `CCX_GPU_FP32=1` gives float32 matrix values with float64 unknowns/residual (the gpucfd mixed-precision policy); its measured error on FEM stiffness matrices is reported below and is why float64 is the default |
+| Block / sliced ELL storage with coalesced warp reads | Default: **3x3 node-block SELL-32 (BSR)** -- one slot per FE node pair, dense 3x3 block stored in nine planes so every warp load is a contiguous 32-lane read; fallback: scalar SELL-32 (`CCX_GPU_BLOCK=0`, or non-mechanical equation sets) |
+| Fused memory passes, all scalars on the device, host sync only every N iterations | `k_bpap64` (block SpMV + p.y in one pass), `k_xr` (x/r update + r.r + max|r|), scalar state in an 8-double device array, read back every `CCX_GPU_BATCH` (16) iterations; non-blocking uploads |
+| Measured, not assumed, precision policy | Default **float64** matrix values and vectors.  `CCX_GPU_FP32=1` (scalar layout only) gives float32 matrix values with float64 unknowns/residual; its measured error on FEM stiffness matrices is reported below and is why float64 is the default |
 | Fallback rather than a silent wrong answer | No OpenCL device / fp64 missing / kernel build failure / allocation failure / non-convergence or breakdown -> OpenMP CSR CG fallback |
 
 The previous CUDA PTX path (`nvcuda.dll`, `sm_75`) was removed: it could only run on a
@@ -27,61 +27,90 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | variable | default | effect |
 |---|---|---|
 | `CCX_NO_GPU=1` | off | force the OpenMP CSR CG fallback |
+| `CCX_GPU_BLOCK=0` | on | disable the 3x3 node-block path, use the scalar SELL-32 path |
 | `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64) |
 | `CCX_GPU_MAXIT=n` | `100000` | iteration cap before the CPU fallback is used |
 | `CCX_GPU_BATCH=n` | `16` | iterations between host convergence checks |
-| `CCX_GPU_FP32=1` | off | float32 matrix values, float64 accumulation/vectors |
+| `CCX_GPU_FP32=1` | off | float32 matrix values, float64 accumulation/vectors (scalar path) |
 | `CCX_GPU_DEVICE=s` | largest compute-unit count | pick the OpenCL GPU whose name contains `s` |
 | `CCX_GPU_VERBOSE=1` | off | print the residual of every batch |
 
-The solver prints one line per solve with device name, SELL padding, iterations,
+The block path needs the mechanical equation numbering (`nactdof`, `nk`, `mt` passed to
+`preiter` from `linstatic.c`, `nonlingeo.c`).  Every equation must map onto one of the
+three mechanical dofs (x, y, z) of a node and no higher dof may be active; otherwise --
+e.g. coupled thermal or electromagnetic systems, or any caller without node information
+-- the solver falls back to the scalar SELL-32 path, and if that is not usable to the
+OpenMP CSR CG.  Missing (constrained / MPC) dofs become identity rows in the expanded
+3*nk system.
+
+The solver prints one line per solve with device name, layout, padding, iterations,
 residual, upload and solve time and the effective SpMV bandwidth.
 
 ## Measured (2026-12-17)
 
-### M8 pure-bending bar ladder (C3D20R, `m8lib.py`, `SOLVER=ITERATIVE SCALING`, float64)
+### M8 pure-bending bar ladder (C3D20R, `m8lib.py`, `SOLVER=ITERATIVE SCALING`)
 
 cfd-1, NVIDIA RTX 3060 12 GB (OpenCL 3.0 CUDA, driver 580.196), `OMP_NUM_THREADS=4`.
-The host was busy with STAR-CCM+ (~12 of 16 cores) while the GPU was idle; the
-GPU timings are clean, the host-side assembly is slower than on an idle box.
+The host was busy with STAR-CCM+ (~12 of 16 cores) while the GPU was idle; the GPU
+timings are clean, the host-side assembly is slower than on an idle box.
 
-| rung | eqns | nonzeros | SELL slots (pad) | iters | upload ms | solve ms | eff. GB/s | total wall s | rel. field error vs closed form |
-|---|---|---|---|---|---|---|---|---|---|
-| k=4 | 10,927 | 1,481,495 | 1,736,960 (14.7 %) | 576 | 5.0 | 54.1 | 229 | 0.25 | 1.75e-7 (print floor) |
-| k=6 | 33,023 | 4,848,671 | 5,404,160 (10.3 %) | 832 | 23.4 | 193.7 | 288 | 0.55 | 1.72e-7 |
-| k=10 | 139,279 | 21,889,583 | 23,415,904 (6.5 %) | 1376 | 67.5 | 1306.3 | 305 | 2.60 | 1.50e-7 |
-| k=12 | 234,959 | 37,585,079 | 39,777,568 (5.5 %) | 1664 | 149.0 | 2669.3 | 307 | 4.81 | 1.75e-7 |
-| k=20 | 1,035,759 | 171,787,863 | 177,837,248 (3.4 %) | 2784 | 586.2 | 19906.0 | 308 | 28.87 | 1.75e-7 |
+**3x3 node-block SELL-32 path (default):**
 
-The GPU SpMV runs at 305-308 GB/s against the 334 GB/s float64 triad bandwidth measured
-by gpucfd's `tests/device_check.py` on the same card (92 % of achievable bandwidth), i.e.
-the kernel is memory-bound as intended.  CSR + SELL build on the host is 1.5 s at k=20
-(plus one-time OpenCL JIT, ~0.16 s per process).
+| rung | eqns (nk nodes) | blocks (slots, pad) | iters | upload ms | solve ms | eff. GB/s | total wall s | rel. field error vs closed form |
+|---|---|---|---|---|---|---|---|---|
+| k=4 | 10,927 (3,665) | 165,837 (197,472, 16.0 %) | 576 | 0.6 | 63.5 | 143 | 0.32 | 1.75e-7 (print floor) |
+| k=6 | 33,023 (11,053) | 541,449 (609,472, 11.2 %) | 832 | 0.7 | 173.3 | 233 | 0.58 | 1.72e-7 |
+| k=10 | 139,279 (46,541) | 2,439,561 (2,615,840, 6.7 %) | 1376 | 45 | 1003 | 285 | 2.20 | 1.50e-7 |
+| k=12 | 234,959 (78,481) | 4,186,701 (4,437,632, 5.7 %) | 1664 | 93 | 2071 | 283 | 4.21 | 1.75e-7 |
+| k=20 | 1,035,759 (345,681) | 19,116,621 (19,799,168, 3.4 %) | 2768 | 139-586 | 15170-15190 | 286-287 | 24.4-24.6 | 1.75e-7 |
 
-Same k=20 deck on the other fleet GPUs (Windows 11, native AMD OpenCL):
+**Scalar SELL-32 path (`CCX_GPU_BLOCK=0`, the previous version) for comparison, same card:**
 
-| GPU | OpenCL device | iters | solve ms | eff. GB/s | upload ms | total wall s | rel. field error |
-|---|---|---|---|---|---|---|---|
-| Radeon RX 7700 XT 12 GB (ar-w04) | `gfx1101` | 2768 | 15434.7 | 395 | 164.1 | 25.71 | 1.75e-7 |
-| Radeon RX 6600 8 GB (ar-w02) | `gfx1032` | 2768 | 28706.9 | 212 | 377.0 | 38.16 | 1.75e-7 |
-| GeForce RTX 3060 12 GB (cfd-1) | CUDA | 2784 | 19906.0 | 308 | 586.2 | 28.87 | 1.75e-7 |
+| rung | iters | solve ms | eff. GB/s | total wall s |
+|---|---|---|---|---|
+| k=4 | 576 | 54.1 | 229 | 0.25 |
+| k=6 | 832 | 193.7 | 288 | 0.55 |
+| k=10 | 1376 | 1306.3 | 305 | 2.60 |
+| k=12 | 1664 | 2669.3 | 307 | 4.81 |
+| k=20 | 2784 | 19906.0 | 308 | 28.87 |
 
-Small rungs on the Radeons agree with the NVIDIA card to the printed digit:
+The block layout cuts the bytes per iteration from 12 B per scalar nonzero to 76 B per
+3x3 block (8.44 B per entry, -30 %), including 3x fewer indirect column loads (one
+neighbour id per nine values).  Solve time drops 10 % at k=6, 23 % at k=10, 22 % at k=12
+and 24 % at k=20; the solve is memory-bandwidth bound at 283-287 GB/s against the
+334 GB/s float64 triad measured by gpucfd's `tests/device_check.py` on the same card
+(86 % of achievable bandwidth).  At k=4 the block grid is only 3,665 nodes = 15
+workgroups of 256 on a 28-SM card, so the scalar path stays slightly faster there
+(the block path still wins at k=4 on the Radeons: 36-38 ms against 63-80 ms).  Iteration
+counts change by at most 16 (2768 against 2784 at k=20) because the summation order is
+different; the closed-form error is identical to the printed digit.
 
-| rung | RX 7700 XT iters / solve ms | RX 6600 iters / solve ms | RTX 3060 iters / solve ms |
-|---|---|---|---|
-| k=4 | 576 / 78.8 | 576 / 63.0 | 576 / 54.1 |
-| k6 | 832 / 200.6 | 832 / 323.1 | 832 / 193.7 |
-| k=20 | 2768 / 15434.7 | 2768 / 28706.9 | 2784 / 19906.0 |
+Same k=20 deck on the other fleet GPUs (Windows 11, native AMD OpenCL, block path):
+
+| GPU | OpenCL device | iters | solve ms | eff. GB/s | total wall s | rel. field error |
+|---|---|---|---|---|---|---|
+| Radeon RX 7700 XT 12 GB (ar-w04) | `gfx1101` | 2768 | 11076.8 | 393 | 19.54 | 1.75e-7 |
+| Radeon RX 6600 8 GB (ar-w02) | `gfx1032` | 2768 | 20708.5 | 210 | 29.92 | 1.75e-7 |
+| GeForce RTX 3060 12 GB (cfd-1) | CUDA | 2768 | 15170-15190 | 287 | 24.4-24.6 | 1.75e-7 |
+
+Small rungs on the Radeons (block path):
+
+| rung | RX 7700 XT iters / solve ms / GB/s | RX 6600 iters / solve ms / GB/s |
+|---|---|---|
+| k=4 | 576 / 38.0 / 238 | 576 / 35.6-36.0 / 252-254 |
+| k=6 | 832 / 76.1 / 530 | 832 / 220.8 / 183 |
+| k=20 | 2768 / 11076.8 / 393 | 2768 / 20708.5 / 210 |
+
+(RX 7700 XT k=6 exceeds DRAM bandwidth because the 46 MB block matrix nearly fits its
+48 MB Infinity Cache; RX 6600 k=6 takes 220.8 ms against 323.1 ms with the scalar path;
+RX 7700 XT k=20 goes 15.43 s -> 11.08 s, -28 %.)
 
 Cross-vendor `.dat` comparison: identical checked error (`1.7486884873144747e-7` at k=4
-and k=20); the raw `.dat` differs only in the last printed mantissa digit
-(max abs 1e-11, 2.7e-15 relative to the largest value at k=4, 2.9e-17 at k=20) because
-the NVIDIA and AMD OpenCL compilers contract FMA differently.  Iteration counts differ
-by at most 16 of 2784 between vendors for the same reason.
-
-Laptop NVIDIA RTX 3050 6 GB (AR-LM2, Windows, shared desktop): k=4, 576 iters,
-151.3 ms, 82 GB/s effective, closed-form error 1.75e-7.
+and k=20 on all three cards); the raw `.dat` differs only in the last printed mantissa
+digit (max abs 1e-11) because NVIDIA and AMD OpenCL compilers contract FMA differently.
+RX 7700 XT and RX 6600 k=4 `.dat` files are byte-identical.  Laptop NVIDIA RTX 3050
+6 GB (AR-LM2, Windows, shared desktop): k=4 block path 125.4 ms, 72 GB/s, closed-form
+error 1.75e-7.
 
 ### Comparison with the M8 solver ladder at ~1.04 M equations (`ccx_lab/notes/FINDINGS.md`)
 
@@ -92,11 +121,11 @@ Laptop NVIDIA RTX 3050 6 GB (AR-LM2, Windows, shared desktop): k=4, 576 iters,
 | PARDISO nt=12 | 69.8 | 20.7 GB |
 | PaStiX mixed nt=12 | 67.8 | 32.0 GB |
 | ITERATIVE SCALING nt=1 | 568.5 | 1.86 GB |
-| **this solver, RX 7700 XT (OpenCL)** | **15.4** | ~2.2 GB VRAM |
-| **this solver, RTX 3060 (OpenCL)** | **19.9** | ~2.2 GB VRAM |
-| **this solver, RX 6600 (OpenCL)** | **28.7** | ~2.2 GB VRAM |
+| **this solver, RX 7700 XT (OpenCL, block)** | **11.1** | ~1.7 GB VRAM |
+| **this solver, RTX 3060 (OpenCL, block)** | **15.2** | ~1.7 GB VRAM |
+| **this solver, RX 6600 (OpenCL, block)** | **20.7** | ~1.7 GB VRAM |
 
-Total CalculiX wall time at k=20 is 25.7-38.2 s (solve + host assembly + CSR/SELL
+Total CalculiX wall time at k=20 is 19.5-29.9 s (solve + host assembly + CSR/block
 build + upload); the single-threaded ITERATIVE SCALING baseline is 568.5 s for the
 solve alone.  The GPU solver ends at a tighter stopping rule (`||r||_2/||b||_2 <= 1e-8`)
 than the legacy `max|r| <= 0.005 mean|b|` criterion, hence ~10 % more iterations than
@@ -117,26 +146,36 @@ matrices:
 
 3D quadratic-element stiffness matrices reach cond ~1e7 (measured on the k=4 dump), so
 float32 matrix rounding costs O(cond * eps32) in the solution.  The default is therefore
-float64 (and the k=20 memory fits 8 GB cards: 177.8 M slots * 12 B = 2.1 GB).  This is
-the reason the gpucfd policy "float32 matrix + float64 vectors" is offered as an option
-here but not made the default.
+float64.  This is the reason the gpucfd policy "float32 matrix + float64 vectors" is
+offered as an option here but not made the default.
 
-### Why diagonal-scaled CG and not the CFD solver's aggregation AMG
+## Optimization study (round 2, 2026-12-17)
 
-Tried before committing to the plain kernel, on the k=4 elasticity dump (10,927 eqns):
+Where the k=20 run went (RTX 3060, scalar path, 28.87 s): GPU solve 19.9 s (69 %),
+host perturbations 3.5 s, host assembly 1.5 s, CSR + layout build 1.5 s, upload 0.6 s,
+results/IO ~0.8 s.  The solver work is ~90 % SpMV memory traffic, so the levers are:
+bytes per iteration, iterations, bandwidth efficiency, and setup.
 
-| preconditioner | outer iterations to 1e-8 | note |
+| lever | result | decision |
 |---|---|---|
-| diagonal-scaled CG (this solver) | 564 (Python), 576 (GPU) | 1 SpMV per iteration |
-| node-block aggregation AMG, UA K-cycle (the gpucfd v9 cycle) | not converged: relres 2e-3 after 300 | dense spectrum of elasticity (25 % of modes below lambda=0.8 of 5.7) |
-| smoothed aggregation + rigid-body modes, Jacobi V-cycle | 269 (own Python), 144 with pyamg symmetric GS | V-cycle costs 3-5 SpMV-equivalent + denser setup |
-| SSOR-PCG / ILU(0)-PCG | 935 / >3000 | SSOR slower than plain CG; ILU(0) unstable on the positive off-diagonals |
-| Chebyshev polynomial preconditioner (deg 3-8) | 71-155 | same total SpMV count as plain CG (CG is Krylov-optimal) |
+| **3x3 node-block SELL-32 layout** | -30 % bytes per iteration; solve -23 to -28 % at k=10..20 (cfd-1, ar-w04, ar-w02) | **adopted as default** |
+| **Nine value planes** (`v[t*tot+slot]`, warp load = 32 contiguous doubles) | slot-major AoS block layout was 4x sector-amplified and gave no gain (k=4 54.4 ms); planes fixed it (k=10 1041 ms -> 985 ms) | **adopted** |
+| `restrict` + `#pragma unroll 4` in `k_bpap64` | k=10 1041 -> 985 ms (unroll 8: 984 ms, no further gain) | **adopted** |
+| Non-blocking uploads (`CL_FALSE`, in-order queue) | uploads 0.14-0.6 s at k=20, overlapped with enqueue; total unchanged within noise | kept |
+| **Tolerance sweep** (`||r||/||b||` 1e-6 vs 1e-8) | k=10: 1312 vs 1376 iters (-4.6 %); k=20: 2640 vs 2784 (-5.2 %); closed-form error unchanged at print floor (1.749e-7) | default kept at 1e-8 (tighter accuracy; ~5 % available via `CCX_GPU_TOL=1e-6`) |
+| **Degree-sorted SELL rows** (counting sort by block-row degree) | padding 6.7 % -> 0.1 % at k=10, but solve 985 -> 1029 ms (+4 %): permuted rows destroy the neighbour-gather cache locality | **rejected** (reverted) |
+| Padded block slots | 3.4 % at k=20, 6.7 % at k=10, 11.2 % at k=6 | accepted |
+| Assembly AMG (node-block UA K-cycle; smoothed aggregation + rigid modes; SSOR; ILU(0); Chebyshev) | on the k=4 dump: diagonal CG 564 iters; pyamg SA+rigid+GS 144; own SA V-cycle 269; UA K-cycle stalled at relres 2e-3/300; SSOR 935; ILU(0) >3000; Chebyshev 71-155 iters at equal SpMV count | not used: V-cycle costs 3-5 SpMV-equivalents, and the elasticity spectrum (25 % of modes below lambda=0.8 of 5.7) defeats the cheap aggregation variants |
 
-So on this matrix class the V-cycle costs more per reduction than the iterations it
-saves; the CG kernel at 92 % of memory bandwidth is the faster wall-clock solver.
-The AMG investigation is reproducible from the dumped matrix (`CCX_DUMP_MATRIX` was a
-development hook, not part of the committed solver).
+Candidate further work (not implemented):
+
+- Build the block layout straight from `ad/au/icol/irow` (skipping the eq-CSR and its
+  2 GB host arrays): would save ~0.7-0.9 s of the 24.5 s at k=20 and lowers host RAM.
+- A GPU-resident multigrid with a stronger (block) smoother, only if a future problem
+  class shows AMG iteration counts that stay flat with mesh size.
+- Mixed precision with iterative refinement using a float32 block matrix (40 B/block
+  instead of 76 B): needs an outer float64 residual SpMV per refinement, net gain
+  uncertain, accuracy risk not worth it for the 0.4-2.6 % error measured above.
 
 ### Functional checks
 
@@ -145,24 +184,24 @@ development hook, not part of the committed solver).
 - `ccx_lab` bench subset with `SOLVER=ITERATIVE SCALING` added, GPU vs `CCX_NO_GPU=1`
   on the same binary: C3D8/C3D10/C3D20R/C3D4 patches, CAX8, CPS8, S8R shells, ortho and
   21-constant anisotropic, unsymmetric composite, gravity, gmsh NAFEMS LE1/LE10 -- all
-  complete with matching `.dat` fields.  On `m01_ortho_uniaxial` the GPU result is
-  exact to all printed digits (`u_y = -2.142857e-7`); the legacy CPU stopping rule
-  returned `-2.093440e-7` (2.3 % off) after 16 iterations, the GPU tight tolerance
-  needed 32.
+  complete with matching `.dat` fields on the block path.  On `m01_ortho_uniaxial` the
+  GPU result is exact to all printed digits (`u_y = -2.142857e-7`); the legacy CPU
+  stopping rule returned `-2.093440e-7` (2.3 % off) after 16 iterations.
 - Forced non-convergence (`CCX_GPU_MAXIT=5` on k=6): warning + CPU fallback, answer at
   the print floor.
-- Determinism: two GPU runs of k=6 with `OMP_NUM_THREADS=1` are byte-identical
-  (`sha256 a90970ac...`); at `OMP_NUM_THREADS=4` the existing threaded assembly/results
-  in CalculiX introduce round-off-level differences (2,633 `.dat` lines, worst 1e-14),
-  observed identically on the CPU fallback, so it is not the GPU solver.
-- Batch size (4 vs 64) and tolerance (1e-6: 800 iters vs 832, same closed-form error to
-  the printed digit) behave as expected.
+- Determinism: two GPU runs of k=6 with `OMP_NUM_THREADS=1` are byte-identical; at
+  `OMP_NUM_THREADS=4` the existing threaded assembly/results in CalculiX introduce
+  round-off-level differences (observed identically on the CPU fallback), so it is not
+  the GPU solver.
+- Batch size (4 vs 64) and tolerance behave as expected.
 
 ## Files
 
-- `src/gpu_solver.c` -- the whole solver (OpenCL loader, kernels, SELL-32 builder,
-  device solve, OpenMP fallback).  No other source file changed; `Makefile.inc`
-  already lists `gpu_solver.c`.
+- `src/gpu_solver.c` -- the whole solver (OpenCL loader, kernels, scalar SELL-32 and
+  3x3 block SELL-32 builders, block solver, scalar solver, OpenMP fallback).
+- `src/preiter.c`, `src/linstatic.c`, `src/nonlingeo.c`, `src/electromagnetics.c`,
+  `src/CalculiX.h` -- pass `nactdof, nk, mt` through `preiter` to the solver
+  (electromagnetics passes NULL/0/0 -> scalar or CPU path).
 
 ## Known limits
 
@@ -170,9 +209,10 @@ development hook, not part of the committed solver).
   `ITERATIVE CHOLESKY`, PARDISO, SPOOLES and ARPACK paths are untouched.
 - 32-bit equation / value indices (`ITG == int`); systems above 2^31-1 equations or
   nonzeros fall back with an error message.
-- The float32 matrix mode is for memory/speed experiments only.
-- SELL padding is 3-15 % depending on mesh size (rows are in CalculiX's natural order,
-  not sorted by length).
+- The float32 matrix mode is for memory/speed experiments only and only exists on the
+  scalar path.
+- Block path requires mechanical 3-dof node numbering; other dof layouts use the scalar
+  SELL-32 path.
 - Windows decks containing sub-1e-12 noisy node coordinates written with a blank after
   the comma (`184, 0.0, 6.9e-18, ...`) are rejected by the MinGW gfortran-16 build
   during *input parsing* (a compiler/parser quirk, unrelated to the solver; the same
