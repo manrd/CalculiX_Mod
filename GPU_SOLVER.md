@@ -309,6 +309,39 @@ used private `double[7]` arrays and sequential reductions and cost +13.6 % time 
 iteration (6.28 ms/iter); the unrolled/parallel-reduction kernels cost +4.8 % time per
 iteration for +3.2 % bytes (5.80 ms/iter), giving the full 17 % solve win.
 
+## State-of-the-art survey and next algorithm candidates (2026-12-18)
+
+Hardware/constraint summary: RTX 3060 12 GB (360 GB/s, FP64 ~1/64 of FP32), RX 7700 XT
+12 GB (~432 GB/s), RX 6600 8 GB, RTX 3050 laptop; portable OpenCL 1.2 (no vendor
+libraries/CUDA/HIP/tensor-core intrinsics), FP64 accuracy at print floor.  Current
+solver is memory-bandwidth bound (280 GB/s effective on RTX 3060 vs 334 GB/s triad;
+393 GB/s on RX 7700 XT vs ~432 GB/s) and iteration-count bound (464/1104/2192 iters at
+k=4/10/20 with the 6-mode rigid coarse preconditioner).
+
+SOTA methods assessed for applicability:
+
+| method / recent evidence | applicability to this solver | expected value |
+|---|---|---|
+| **Smoothed-aggregation AMG with rigid-body near-null modes + Chebyshev polynomial smoother** ([SA block AMG elasticity 2022](https://arxiv.org/abs/2202.09056); [optimal polynomial smoothers 2024/2025](https://arxiv.org/pdf/2407.09848); [Ginkgo AMG 2024](https://journals.sagepub.com/doi/10.1177/10943420241268323); [AmgX](https://developer.nvidia.com/amgx)) | **Best match.** A CPU pyamg 5.4.1 prototype on the actual k=4/6/10 dumps, using the same 6 physical rigid modes as near-nullspace B, smoothed aggregation and degree-3 Chebyshev pre/post smoothers (matvec-only, no triangular solves), gave **26 / 27 / 41 CG iterations** vs **464 / 668 / 1104** for the current coarse PCG; operator complexity only **1.02 / 1.05 / 1.04** (3 levels at k=10: 139,279 -> 3,264 -> 42 unknowns, coarse solver pinv).  On GPU a V-cycle costs ~7-9 fine SpMVs (6 Chebyshev + residual + sparse P/R + small coarse), so estimated solve ~3-4x faster at k=10/k=20 if setup is fast enough.  The earlier round-2 AMG rejection was for Gauss-Seidel/UA K-cycle/diagonal smoothing; polynomial Chebyshev with rigid-mode SA changes the result. | **high**: investigate/implement GPU-resident SA-AMG preconditioner in OpenCL 1.2 (setup Galerkin P^T A P via block SpGEMM is the hard part; must fit in <1-2 s GPU setup and 8 GB VRAM; coarse hierarchy + P/R memory likely ~0.5-1.5 GB extra) |
+| **Multilevel Additive Schwarz / connectivity-enhanced MAS** ([StiffGIPC 2025](https://dl.acm.org/doi/full/10.1145/3735126)) | GPU-friendly domain-decomposition preconditioner using local rigid/spectral modes per subdomain; reported 1.6-2.2x time-to-solution over block-Jacobi PCG on stiff elastic IPC (iterations 171-258 vs 1082-1474).  Natural extension of our global 6-mode coarse space to per-subdomain modes; needs node-graph partition (METIS-like) and local mode solves, but no full AMG SpGEMM hierarchy. | medium-high; lower setup risk than full AMG, possibly 2-3x fewer iterations than global coarse modes |
+| **Sparse approximate inverse (SPAI/AINV) / learned GNN-SPAI** ([NeurIPS 2025](https://proceedings.neurips.cc/paper_files/paper/2025/file/23fcc63005ac1a6e460ec4e209d17607-Paper-Conference.pdf); [ES-SC-SD-AINV 2026](https://www.jstage.jst.go.jp/article/ipsjjip/34/0/34_1084/_article/-char/en)) | GPU-friendly no triangular solves; learned SPAI reports 40-53% solution-time reduction vs Diag/IC/SPAI on heat/PDE datasets.  Applying an approximate inverse adds another sparse matvec per iteration (effectively doubles matrix traffic unless M is much sparser); traditional SPAI quality on 3-D elasticity is uncertain and construction cost/setup not trivial. | medium; worth a CPU prototype only after AMG/MAS |
+| **Mixed precision / nested Krylov / adaptive tile precision** ([EvoCG 2026](https://arxiv.org/html/2611.04469); [five-precision GMRES-IR 2024](https://epubs.siam.org/doi/10.1137/23M1549079); [nested FP16 Krylov 2025](https://arxiv.org/pdf/2505.20719); [Ginkgo mixed-precision AMG 2024](https://publikationen.bibliothek.kit.edu/1000168914/152351892)) | SOTA gains come from low precision in **preconditioner/coarse levels** or tile-wise control with FP64 true-residual checks, not from replacing the FP64 operator (our pure-FP32 error reaches 24.8% at k20; restarted refinement is 8.8x slower).  Ginkgo mixed-precision AMG gives ~12% extra; EvoCG reports 1.28x over FP64 CG on average on newer GPUs.  Safe path: FP64 outer CG + FP32/FP16 coarse-level AMG preconditioner once AMG exists. | medium after AMG; 10-20% incremental, large precision/engineering risk |
+| **Symmetric half-storage SpMV** ([StiffGIPC 2025 SRBK, ~2x over cuSPARSE BSR](https://dl.acm.org/doi/full/10.1145/3735126)) | Storing only diagonal+upper blocks halves matrix values, but needs transposed-contribution reduction (hash/atomic or lower-SELL T buffer).  Our estimate with a deterministic T buffer was ~10-14% net bytes (and scatter-write risk); FP64 atomics are not portable OpenCL 1.2. | low-medium; <=10-15% solve, not first choice |
+| **SpMV format/data-layout research** (SELL-C-sigma/CoD-SELL dictionary compression, CB-SpMV 2025/2026, BSAS 2025) | Claims 1.3-4x over cuSPARSE CSR on general unstructured matrices; our 3x3 nine-plane SELL-32 block layout is already within 9-16% of the card's triad bandwidth, and `nbi` is only 5% of bytes, so layout gains are small here. | low; micro-tuning only |
+| **Tensor-core / warp-MMA SpMV, persistent-kernel / CUDA-graph PCG** ([warp-MMA PCG 2025](https://www.sciencedirect.com/science/article/pii/S0965997825000742); [triple-overlap pipelined Krylov 2026](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100c102/2lkuFY08Ofm)) | FP64 tensor-core MMA needs A100/H100-class hardware; consumer RTX 3060/Radeon RX have no FP64 tensor cores, and OpenCL 1.2 exposes neither MMA/Tensor cores nor CUDA graphs.  Single-GPU kernel launch/sync overhead is already <2% of this solve. | not applicable |
+| **Direct sparse solvers / matrix-free element-by-element / communication-avoiding CG** | Direct factorization needs 20-32 GB for 1M DOFs (does not fit single consumer GPU); matrix-free needs element stiffness recomputation and has similar or larger traffic for assembled arbitrary decks; CA-CG reduces global syncs on multi-GPU, not matrix bytes on one GPU. | not applicable here |
+
+Recommended next step (ordered): (1) **OpenCL SA-AMG preconditioner with rigid-mode
+near-nullspace and Chebyshev smoother** as a drop-in SPD preconditioner for the current
+FP64 block CG (start with two/three-level setup, block 3x3 operators, FP64 coarse
+operators, FP32 later for coarse levels; target setup <1-2 s and V-cycle ~7-9 SpMVs);
+(2) if GPU AMG setup proves too costly, **connectivity-enhanced MAS / two-level
+subdomain rigid-mode coarse space** reusing the existing node graph and block format;
+(3) consider mixed-precision coarse levels only after the preconditioner is in place.
+Also note total wall at k20 is ~21 s of which the GPU solve is 12.7 s; host assembly /
+matrix setup / IO outside the GPU solver is ~6-8 s, so solver-side AMG cannot reduce
+total wall below ~1.6-2.0x without also optimizing the CalculiX host path.
+
 ## Optimization study (round 3, 2026-12-18): repeated calls, loads, loops and waits
 
 Code audit of `src/gpu_solver.c` + host-side builder, measured without changing
