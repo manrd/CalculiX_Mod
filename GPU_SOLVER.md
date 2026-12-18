@@ -32,6 +32,8 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | `CCX_GPU_COARSE=0` | on (block path) | disable the rigid-body-mode coarse preconditioner (plain block PCG, for A/B) |
 | `CCX_GPU_PREC=1` | off | experimental pure-FP32 block PCG + coarse preconditioner (all matrix values, vectors, state and reductions float32) |
 | `CCX_GPU_PREC=2` | off | experimental mixed solver: float32 matrix + float64 vectors/state inner PCG, with float64 iterative-refinement corrections against the float64 matrix (`CCX_GPU_ETA`, default `1e-2`, sets the inner relative residual target) |
+| `CCX_GPU_AMG=1` | off | experimental **UA-AMG V-cycle preconditioner** for the FP64 block path (6 rigid near-null modes, greedy node aggregation, Chebyshev degree-1/Jacobi smoother, dense coarse inverse); see the UA-AMG section below.  On any hierarchy-build, upload or PCG failure/non-convergence it retries the existing rigid-mode block PCG, so the fallback path is unchanged |
+| `CCX_GPU_AMG_BATCH=n` | `1` | AMG outer PCG iterations queued between host convergence checks (`n=1` checks every iteration; larger batches reduce host syncs but may execute extra iterations/V-cycles after convergence -- did not pay off in laptop tests) |
 | `CCX_GPU_TOL=x` | `1e-8` | stop when `||r||_2 / ||b||_2 <= x` (scaled system, float64) |
 | `CCX_GPU_MAXIT=n` | `100000` | iteration cap before the CPU fallback is used |
 | `CCX_GPU_BATCH=n` | `16` | iterations between host convergence checks |
@@ -341,6 +343,126 @@ subdomain rigid-mode coarse space** reusing the existing node graph and block fo
 Also note total wall at k20 is ~21 s of which the GPU solve is 12.7 s; host assembly /
 matrix setup / IO outside the GPU solver is ~6-8 s, so solver-side AMG cannot reduce
 total wall below ~1.6-2.0x without also optimizing the CalculiX host path.
+Follow-up: the first implementation used the **unsmoothed-aggregation (UA)** variant
+(greedy node aggregation + the six rigid modes + degree-1 Chebyshev/Jacobi smoother),
+measured in the next section; smoothed aggregation / degree-3 Chebyshev remain candidates
+for later if the UA V-cycle needs fewer iterations.
+
+# First implementation of the recommendation: UA-AMG preconditioner (2026-12-18)
+
+Status: **implemented and validated end-to-end on the local laptop GPU, opt-in via
+`CCX_GPU_AMG=1`**.  The default path is deliberately still the previous FP64 block
+SELL-32 PCG + rigid-mode additive coarse preconditioner (`CCX_GPU_AMG=0` default)
+until the new path is validated on the Linux/NVIDIA and AMD fleet hosts and across the
+multi-deck suite; the LAN/VPN was unreachable during this implementation session, so
+only the local Windows RTX 3050 was measured.  Linux compilation was checked in WSL.
+
+### What was implemented (`src/gpu_solver.c`)
+
+This is the **unsmoothed-aggregation (UA)** AMG variant of the recommendation, with
+the six physical rigid-body modes as near-nullspace vectors and a degree-1 polynomial
+(Jacobi/Chebyshev) smoother.  It is a single SPD V-cycle applied as the preconditioner
+of the existing FP64 block PCG (no change to the fine operator, scaling, tolerance
+`1e-8`, or print-floor accuracy policy):
+
+- **Greedy node aggregation on the host**: each unassigned active node is a root and
+  takes every unassigned active neighbour (off-diagonal block graph; isolated leftover
+  nodes attach to an adjacent aggregate).  Inactive (constrained/MPC) nodes are excluded
+  from the hierarchy; inactive dofs of active nodes have zero prolongator rows.
+  `BlockSell` now carries `deg` (off-diagonal neighbour count per node) for this pass.
+- **Rigid-mode prolongator with local QR**: for every aggregate the six global rigid
+  modes (the same `Qd` built by `build_rigid_modes`, zero on constrained/MPC dofs) are
+  stacked as a local block `B_i` and factorised `B_i = Q_i R_i` by column-normalised
+  Gram-Schmidt/QR (`Q_i` has 6 orthonormal columns, `R_i` is 6x6).  Rank-deficient local
+  columns are completed with arbitrary orthonormal coordinate directions (with relative
+  column scaling) so the prolongator stays full rank.  The prolongator is block-diagonal
+  with `Q_i` per aggregate (6 values per scalar fine dof); restriction is its transpose.
+  The next coarse level's near-nullspace blocks are `R_i`.
+- **Galerkin coarse operators**: `A_c = P^T A P` assembled in 6x6 block CSR on the host.
+  Level 0 reads the fine 3x3 block-SELL planes directly (`B->v` + `B->deg`), coarse
+  levels read the previous level's block CSR.  Coarsening repeats until the coarsest
+  level has `<= 400` scalar dofs (k=4: 3 levels, coarsest 258; k=10: 4 levels, 312;
+  k=20: 5 levels, 312), where a dense Cholesky inverse is built on the host and solved
+  by one GEMV kernel on the GPU.  Coarse operators remain FP64.
+- **Smoother**: one damped-Jacobi / Chebyshev degree-1 step pre and post per level,
+  `omega = 2 / (rho * (1.1 + 1/30))`, with `rho` of `D^{-1}A` estimated by 20 power
+  iterations at level 0 (queued entirely on the GPU, state on device, initial vector is
+  a deterministic hash-like random vector; factor 1.02 safety) and 25 CPU power
+  iterations on intermediate coarse levels (diagonal inverse from the 6x6 diagonal
+  blocks).  Level 0's scaled diagonal is the identity.  Coarse levels are converted from
+  the transient scalar CSR to a scalar SELL-32 layout for coalesced SpMV, then the CSR
+  is freed.
+- **Fused V-cycle kernels** (each level runs only 4 kernels, not 7): pre-smooth +
+  SpMV (`ak_bspmv_jpre` / `ak_sell_jpre`), residual + restriction in one kernel
+  (`ak_restrict_res`, which computes `Q^T (b - A x_pre)` without materialising a
+  residual vector), prolong-add (`ak_prol_add`), and post-smooth + SpMV
+  (`ak_bspmv_jpost` / `ak_sell_jpost`).  State flow per level: pre writes `x_pre` into
+  `dT` and `A x_pre` into `dX`; restrict reads `dX`; prolong-add updates `dT`; post
+  reads `dT` and writes the final `dX`, so no extra buffer or race is needed.
+- **Device-state outer PCG**: `alpha`, `beta`, `r.r`, `p.y`, `r.z` and `b.b` live in an
+  8-double device state buffer; `ak_bspmv_dot` fuses `y = A p` with `p.y`, `ak_xr` fuses
+  `x += alpha p; r -= alpha y` with `r.r`, and final-reduction kernels compute `alpha`,
+  `beta` and update `p`.  The host enqueues complete iterations and reads state only at
+  the convergence check (default `CCX_GPU_AMG_BATCH=1`; one sync per iteration instead
+  of the three blocking dot reads of a straightforward implementation).
+- **Fallback**: hierarchy failure, upload failure, breakdown, or non-convergence returns
+  from the AMG path and the existing rigid-mode block PCG is run; if that also fails the
+  CPU fallback still applies.  `ocl_amg_src` includes the `cl_khr_fp64` pragma for
+  OpenCL 1.2 portability.
+
+### Measured on AR-LM2 laptop (RTX 3050 6 GB, Windows, MinGW, `OMP_NUM_THREADS=4`)
+
+Paired same-session runs of the same binary (`CCX_GPU_AMG=0` vs `CCX_GPU_AMG=1`,
+`CCX_GPU_AMG_BATCH=1`).  Absolute host times on the shared laptop drift noticeably
+(one earlier quieter k=20 pair gave default 42.33 s total / 32.84 s solve versus AMG
+15.66 s total / 4.97 s solve), so compare the ratios in one paired run rather than
+absolute milliseconds across days.  `host_setup` is the AMG hierarchy build (aggregation,
+local QR, Galerkin assembly, coarse SELL conversion, dense inverse); `upload+setup` is
+all fine-matrix + AMG uploads; `solve` includes the 20-power-iteration `rho` estimate and
+the PCG iterations.
+
+| deck (nk / nvec) | solver | iters | relres | host_setup | upload+setup | solve | total CalculiX | speedup |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| k4 (3,665 / 10,995) | default | 464 | 1.63e-9 | -- | 8.8 ms | 111.8 ms | 0.957 s | -- |
+| | UA-AMG | **49** | 8.70e-9 | 59.5 ms | 11.6 ms | **50.3 ms** | 0.953 s | 2.2x solve, ~1.0x total (host-bound at k4) |
+| k10 (46,541 / 139,623) | default | 1,104 | 8.85e-9 | -- | 42.6 ms | 2,381.4 ms | 5.914 s | -- |
+| | UA-AMG | **57** | 9.43e-9 | 281.0 ms | 57.5 ms | **457.0 ms** | 4.042 s | 5.2x solve, 1.46x total |
+| k20 (345,681 / 1,037,043) | default | 2,192 | 6.57e-9 | -- | 423.9 ms | 36,187.4 ms | 60.466 s | -- |
+| | UA-AMG | **80** | 9.14e-9 | 879.7 ms | 318.6 ms | **4,943.7 ms** | 18.833 s | 7.3x solve, 3.21x total |
+
+Closed-form accuracy (m8lib.py `check_bar`, prints at 7 significant digits) is
+unchanged at the print floor for every rung:
+k4 `field_err_rel = 1.7486884873144747e-07`, k10 `= 1.498875847115948e-07`,
+k20 `= 1.7486884873144747e-07` (identical to the default solver's `.dat`, `tip_rel =
+9.992505643489796e-08`).  Iteration counts (49 / 57 / 80) are in line with the CPU
+pyamg prototype of greedy-aggregation UA-AMG + degree-1 Chebyshev (46 / 45 at k4/k6
+with pyamg's iteration-counting prototype; the GPU power-iteration estimate and
+up-front batched reductions change the last digit).  Level sizes at k20:
+345,681 nodes (1,037,043 scalar dofs) -> 12,220 nodes (73,320) -> 1,835 (11,010) ->
+234 (1,404) -> 52 (312, dense).
+
+### Remaining work / limits of this first AMG version
+
+- **Fleet validation pending**: run on cfd-1 (RTX 3060, Linux), ar-w02/ar-w04 (AMD
+  RX 6600 / RX 7700 XT, Windows) and the multi-deck suite before making AMG the default;
+  the code path is opt-in so existing users are unaffected.
+- **Host setup is the next bottleneck**: at k10 host setup was 125 ms in an unloaded
+  profile (aggregation+QR 7.5 ms, level-0 Galerkin assembly 83.8 ms, coarse rho
+  17.4 ms, SELL conversion 2.8 ms); k20 scales to ~0.7-0.9 s.  The level-0 Galerkin
+  assembly walks all fine 3x3 blocks in OpenMP; blocking/vectorizing that inner loop and
+  possibly skipping explicit zeros are the obvious next optimizations.  Setup is not
+  cached across steps yet.
+- **Iteration count / preconditioner room**: no strength-of-connection filtering or
+  energy-minimising aggregation yet; coarse operators use scalar SELL-32 (padding 1.9 %
+  at k10 level 1) rather than a block-6x6 kernel.  Degree-3 Chebyshev would reduce
+  iterations to ~28-30 at k4/k6 in the pyamg prototype but costs three SpMVs per
+  pre/post smooth (6 vs 2 per cycle), so degree 1 is the better time choice here.
+  The simple greedy aggregation already matched/beat pyamg default UA's 60/62 k4/k6
+  iteration counts in the prototype (46/45), so no strength-of-connection filtering
+  was added yet.
+- **Only tested on the M8 pure-bending bar decks k4/k10/k20** (plus fallback
+  `CCX_GPU_COARSE=0` / non-AMG paths); stress test on tets, shells, MPCs,
+  constrained/MPC heavy models, and multiple steps is needed before default-on.
 
 ## Optimization study (round 3, 2026-12-18): repeated calls, loads, loops and waits
 
