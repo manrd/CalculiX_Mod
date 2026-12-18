@@ -1,1208 +1,428 @@
 /*     CalculiX - A 3-dimensional finite element program                   */
-/*     GPU (CUDA Driver API) + Load-Balanced OpenMP CSR CG Solver          */
+/*     GPU (OpenCL) Mixed-Precision SELL-32 CG Solver + OpenMP CPU fallback */
+
+/*
+   Design follows the AeroRiver GPU CFD solvers (gpucfd core/gpu3d, engine v9):
+     - plain OpenCL 1.2, runtime-loaded (OpenCL.dll on Windows, libOpenCL.so.1 on Linux);
+       no build-time OpenCL dependency, one code path for AMD Radeon and NVIDIA GPUs;
+     - symmetric diagonal scaling D*A*D (the FEM analogue of the pressure-matrix scaling);
+     - SELL-32 sliced ELL layout: rows sorted in 32-row slices, slot 0 = diagonal, column
+       major inside the slice so every warp reads contiguous slots (coalesced);
+     - one fused SpMV + dot-product kernel (y = A p, p.y), one fused update + reduction
+       kernel (x += a p, r -= a y, r.r, max|r|); all scalar CG state stays on the device
+       and is only read back every BATCH iterations (no per-iteration host sync);
+     - precision: default float64 matrix values + float64 vectors (FEM stiffness matrices
+       of quadratic 3D elements reach cond ~1e7, where float32 matrix values were measured
+       to cost 0.4 % solution error on the M8 pure-bending bar); CCX_GPU_FP32=1 switches to
+       float32 matrix values with float64 unknowns/residual (the gpucfd mixed-precision
+       policy: halved matrix traffic, f64 accumulation);
+     - graceful fallback to the load-balanced OpenMP CSR CG when no OpenCL GPU is available
+       or the device solve breaks down (CCX_NO_GPU=1 forces the CPU path).
+
+   Environment:
+     CCX_NO_GPU=1        disable the GPU path
+     CCX_GPU_TOL=x       relative residual tolerance ||r||_2/||b||_2 (default 1e-8)
+     CCX_GPU_MAXIT=n     iteration cap (default 100000)
+     CCX_GPU_BATCH=n     iterations between host convergence checks (default 16)
+     CCX_GPU_FP32=1      store matrix values in float32 (accumulate/vectors float64)
+     CCX_GPU_DEVICE=s    pick the OpenCL device whose name contains s
+     CCX_GPU_VERBOSE=1   print per-batch residuals and device details
+*/
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 #include <omp.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <immintrin.h>
+#else
+#include <dlfcn.h>
 #endif
 #include "CalculiX.h"
 #include "ccx_prof.h"
 
-typedef unsigned long long CUdeviceptr;
-typedef int CUdevice;
-typedef void* CUcontext;
-typedef void* CUmodule;
-typedef void* CUfunction;
-typedef void* CUstream;
-typedef int CUresult;
+/* =====================================================================================
+   OpenCL 1.2 runtime loader (minimal declarations, dynamically resolved)
+   ===================================================================================== */
+typedef int cl_int;
+typedef unsigned int cl_uint;
+typedef unsigned long long cl_ulong;
+typedef intptr_t cl_context_properties;
+typedef void *cl_platform_id;
+typedef void *cl_device_id;
+typedef void *cl_context;
+typedef void *cl_command_queue;
+typedef void *cl_program;
+typedef void *cl_kernel;
+typedef void *cl_mem;
 
-#define CUDA_SUCCESS 0
+#define CL_SUCCESS 0
+#define CL_DEVICE_TYPE_GPU 4u
+#define CL_DEVICE_NAME 0x102Bu
+#define CL_DEVICE_MAX_COMPUTE_UNITS 0x1002u
+#define CL_DEVICE_MAX_MEM_ALLOC_SIZE 0x1010u
+#define CL_DEVICE_GLOBAL_MEM_SIZE 0x101Fu
+#define CL_DEVICE_EXTENSIONS 0x1030u
+#define CL_DEVICE_DOUBLE_FP_CONFIG 0x1032u
+#define CL_DEVICE_VERSION 0x102Fu
+#define CL_PROGRAM_BUILD_LOG 0x1183u
+#define CL_MEM_READ_WRITE (1u << 0)
+#define CL_MEM_COPY_HOST_PTR (1u << 5)
+#define CL_TRUE 1
+#define CL_FALSE 0
 
-typedef CUresult (*pfn_cuInit)(unsigned int);
-typedef CUresult (*pfn_cuDeviceGet)(CUdevice*, int);
-typedef CUresult (*pfn_cuDeviceGetName)(char*, int, CUdevice);
-typedef CUresult (*pfn_cuCtxCreate)(CUcontext*, unsigned int, CUdevice);
-typedef CUresult (*pfn_cuCtxSetCurrent)(CUcontext);
-typedef CUresult (*pfn_cuModuleLoadDataEx)(CUmodule*, const void*, unsigned int, int*, void**);
-typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
-typedef CUresult (*pfn_cuMemAlloc)(CUdeviceptr*, size_t);
-typedef CUresult (*pfn_cuMemFree)(CUdeviceptr);
-typedef CUresult (*pfn_cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);
-typedef CUresult (*pfn_cuMemcpyDtoH)(void*, CUdeviceptr, size_t);
-typedef CUresult (*pfn_cuMemsetD32)(CUdeviceptr, unsigned int, size_t);
-typedef CUresult (*pfn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
-                                       unsigned int, unsigned int, unsigned int,
-                                       unsigned int, CUstream, void**, void**);
-typedef CUresult (*pfn_cuCtxSynchronize)(void);
-
-static int cuda_init_state = 0; /* 0 = untried, 1 = ready, -1 = unavailable */
-static CUcontext cuda_ctx = NULL;
-static CUmodule cuda_mod = NULL;
-static char cuda_dev_name[128] = "CUDA GPU";
-
-/* f32 GPU kernels */
-static CUfunction fn_spmv_f32 = NULL;
-static CUfunction fn_dot_f32 = NULL;
-static CUfunction fn_finish_pz = NULL;
-static CUfunction fn_axpy_r_reduce_f32 = NULL;
-static CUfunction fn_finish_rr = NULL;
-static CUfunction fn_xpay_f32 = NULL;
-
-/* f64 GPU kernels */
-static CUfunction fn_spmv_f64 = NULL;
-static CUfunction fn_dot_f64 = NULL;
-static CUfunction fn_axpy_r_reduce_f64 = NULL;
-static CUfunction fn_xpay_f64 = NULL;
-
-static pfn_cuInit f_cuInit;
-static pfn_cuDeviceGet f_cuDeviceGet;
-static pfn_cuDeviceGetName f_cuDeviceGetName;
-static pfn_cuCtxCreate f_cuCtxCreate;
-static pfn_cuCtxSetCurrent f_cuCtxSetCurrent;
-static pfn_cuModuleLoadDataEx f_cuModuleLoadDataEx;
-static pfn_cuModuleGetFunction f_cuModuleGetFunction;
-static pfn_cuMemAlloc f_cuMemAlloc;
-static pfn_cuMemFree f_cuMemFree;
-static pfn_cuMemcpyHtoD f_cuMemcpyHtoD;
-static pfn_cuMemcpyDtoH f_cuMemcpyDtoH;
-static pfn_cuMemsetD32 f_cuMemsetD32;
-static pfn_cuLaunchKernel f_cuLaunchKernel;
-static pfn_cuCtxSynchronize f_cuCtxSynchronize;
-
-/* Device-resident CG scalar state buffer (40 bytes in GPU global memory):
-   offset 0:  double rr     (current r^T r)
-   offset 8:  double pz     (current p^T z)
-   offset 16: double qk     (step size alpha = rr / pz)
-   offset 24: double ekm1   (beta = rr_new / rr_old)
-   offset 32: double ram    (max_i |r_i|)
-*/
-typedef struct {
-  double rr;
-  double pz;
-  double qk;
-  double ekm1;
-  double ram;
-} CgGpuState;
-
-/* Hand-tuned PTX 6.5 (Turing sm_75) with non-coherent read-only cache loads (ld.global.nc / __ldg)
-   for both pure-float32 (f32) and full-float64 (f64) CSR Conjugate Gradient */
-static const char *cuda_ptx_src =
-".version 6.5\n"
-".target sm_75\n"
-".address_size 64\n"
-"\n"
-"/* === 1a. Subwarp-8 CSR SpMV (pure float32 with ld.global.nc read-only cache) === */\n"
-".visible .entry csr_spmv_subwarp8_f32(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_row_ptr,\n"
-"    .param .u64 param_col_idx,\n"
-"    .param .u64 param_val,\n"
-"    .param .u64 param_x,\n"
-"    .param .u64 param_y\n"
-")\n"
-"{\n"
-"    .reg .pred %p<3>;\n"
-"    .reg .b32 %r<16>;\n"
-"    .reg .b64 %rd<16>;\n"
-"    .reg .f32 %f<6>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    mov.u32 %r2, %ctaid.x;\n"
-"    mov.u32 %r3, %ntid.x;\n"
-"    mov.u32 %r4, %tid.x;\n"
-"    mad.lo.s32 %r5, %r2, %r3, %r4;\n"
-"    shr.u32 %r6, %r5, 3;\n"
-"    and.b32 %r15, %r5, 7;\n"
-"    setp.ge.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_SPMV32_EXIT;\n"
-"\n"
-"    ld.param.u64 %rd1, [param_row_ptr];\n"
-"    ld.param.u64 %rd2, [param_col_idx];\n"
-"    ld.param.u64 %rd3, [param_val];\n"
-"    ld.param.u64 %rd4, [param_x];\n"
-"    ld.param.u64 %rd5, [param_y];\n"
-"\n"
-"    mul.wide.s32 %rd6, %r6, 4;\n"
-"    add.u64 %rd6, %rd1, %rd6;\n"
-"    ld.global.nc.u32 %r7, [%rd6];\n"
-"    ld.global.nc.u32 %r8, [%rd6+4];\n"
-"\n"
-"    mov.f32 %f1, 0f00000000;\n"
-"    add.s32 %r9, %r7, %r15;\n"
-"    setp.ge.s32 %p2, %r9, %r8;\n"
-"    @%p2 bra L_SPMV32_REDUCE;\n"
-"\n"
-"    mul.wide.s32 %rd7, %r9, 4;\n"
-"    add.u64 %rd8, %rd2, %rd7;\n"
-"    add.u64 %rd10, %rd3, %rd7;\n"
-"\n"
-"L_SPMV32_LOOP:\n"
-"    ld.global.nc.u32 %r10, [%rd8];\n"
-"    ld.global.nc.f32 %f2, [%rd10];\n"
-"    mul.wide.s32 %rd11, %r10, 4;\n"
-"    add.u64 %rd12, %rd4, %rd11;\n"
-"    ld.global.nc.f32 %f3, [%rd12];\n"
-"    fma.rn.f32 %f1, %f2, %f3, %f1;\n"
-"    add.u64 %rd8, %rd8, 32;\n"
-"    add.u64 %rd10, %rd10, 32;\n"
-"    add.s32 %r9, %r9, 8;\n"
-"    setp.lt.s32 %p2, %r9, %r8;\n"
-"    @%p2 bra L_SPMV32_LOOP;\n"
-"\n"
-"L_SPMV32_REDUCE:\n"
-"    shfl.sync.down.b32 %f4, %f1, 4, 31, 0xffffffff;\n"
-"    add.f32 %f1, %f1, %f4;\n"
-"    shfl.sync.down.b32 %f4, %f1, 2, 31, 0xffffffff;\n"
-"    add.f32 %f1, %f1, %f4;\n"
-"    shfl.sync.down.b32 %f4, %f1, 1, 31, 0xffffffff;\n"
-"    add.f32 %f1, %f1, %f4;\n"
-"\n"
-"    setp.ne.u32 %p1, %r15, 0;\n"
-"    @%p1 bra L_SPMV32_EXIT;\n"
-"\n"
-"    mul.wide.s32 %rd13, %r6, 4;\n"
-"    add.u64 %rd14, %rd5, %rd13;\n"
-"    st.global.f32 [%rd14], %f1;\n"
-"\n"
-"L_SPMV32_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 1b. Subwarp-8 CSR SpMV (full float64 with ld.global.nc read-only cache) === */\n"
-".visible .entry csr_spmv_subwarp8_f64(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_row_ptr,\n"
-"    .param .u64 param_col_idx,\n"
-"    .param .u64 param_val,\n"
-"    .param .u64 param_x,\n"
-"    .param .u64 param_y\n"
-")\n"
-"{\n"
-"    .reg .pred %p<3>;\n"
-"    .reg .b32 %r<16>;\n"
-"    .reg .b64 %rd<16>;\n"
-"    .reg .f64 %fd<6>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    mov.u32 %r2, %ctaid.x;\n"
-"    mov.u32 %r3, %ntid.x;\n"
-"    mov.u32 %r4, %tid.x;\n"
-"    mad.lo.s32 %r5, %r2, %r3, %r4;\n"
-"    shr.u32 %r6, %r5, 3;\n"
-"    and.b32 %r15, %r5, 7;\n"
-"    setp.ge.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_SPMV64_EXIT;\n"
-"\n"
-"    ld.param.u64 %rd1, [param_row_ptr];\n"
-"    ld.param.u64 %rd2, [param_col_idx];\n"
-"    ld.param.u64 %rd3, [param_val];\n"
-"    ld.param.u64 %rd4, [param_x];\n"
-"    ld.param.u64 %rd5, [param_y];\n"
-"\n"
-"    mul.wide.s32 %rd6, %r6, 4;\n"
-"    add.u64 %rd6, %rd1, %rd6;\n"
-"    ld.global.nc.u32 %r7, [%rd6];\n"
-"    ld.global.nc.u32 %r8, [%rd6+4];\n"
-"\n"
-"    mov.f64 %fd1, 0d0000000000000000;\n"
-"    add.s32 %r9, %r7, %r15;\n"
-"    setp.ge.s32 %p2, %r9, %r8;\n"
-"    @%p2 bra L_SPMV64_REDUCE;\n"
-"\n"
-"    mul.wide.s32 %rd7, %r9, 4;\n"
-"    add.u64 %rd8, %rd2, %rd7;\n"
-"    mul.wide.s32 %rd9, %r9, 8;\n"
-"    add.u64 %rd10, %rd3, %rd9;\n"
-"\n"
-"L_SPMV64_LOOP:\n"
-"    ld.global.nc.u32 %r10, [%rd8];\n"
-"    ld.global.nc.f64 %fd2, [%rd10];\n"
-"    mul.wide.s32 %rd11, %r10, 8;\n"
-"    add.u64 %rd12, %rd4, %rd11;\n"
-"    ld.global.nc.f64 %fd3, [%rd12];\n"
-"    fma.rn.f64 %fd1, %fd2, %fd3, %fd1;\n"
-"    add.u64 %rd8, %rd8, 32;\n"
-"    add.u64 %rd10, %rd10, 64;\n"
-"    add.s32 %r9, %r9, 8;\n"
-"    setp.lt.s32 %p2, %r9, %r8;\n"
-"    @%p2 bra L_SPMV64_LOOP;\n"
-"\n"
-"L_SPMV64_REDUCE:\n"
-"    mov.b64 {%r11, %r12}, %fd1;\n"
-"    shfl.sync.down.b32 %r13, %r11, 4, 31, 0xffffffff;\n"
-"    shfl.sync.down.b32 %r14, %r12, 4, 31, 0xffffffff;\n"
-"    mov.b64 %fd4, {%r13, %r14};\n"
-"    add.f64 %fd1, %fd1, %fd4;\n"
-"\n"
-"    mov.b64 {%r11, %r12}, %fd1;\n"
-"    shfl.sync.down.b32 %r13, %r11, 2, 31, 0xffffffff;\n"
-"    shfl.sync.down.b32 %r14, %r12, 2, 31, 0xffffffff;\n"
-"    mov.b64 %fd4, {%r13, %r14};\n"
-"    add.f64 %fd1, %fd1, %fd4;\n"
-"\n"
-"    mov.b64 {%r11, %r12}, %fd1;\n"
-"    shfl.sync.down.b32 %r13, %r11, 1, 31, 0xffffffff;\n"
-"    shfl.sync.down.b32 %r14, %r12, 1, 31, 0xffffffff;\n"
-"    mov.b64 %fd4, {%r13, %r14};\n"
-"    add.f64 %fd1, %fd1, %fd4;\n"
-"\n"
-"    setp.ne.u32 %p1, %r15, 0;\n"
-"    @%p1 bra L_SPMV64_EXIT;\n"
-"\n"
-"    mul.wide.s32 %rd13, %r6, 8;\n"
-"    add.u64 %rd14, %rd5, %rd13;\n"
-"    st.global.f64 [%rd14], %fd1;\n"
-"\n"
-"L_SPMV64_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 2a. Partial dot product (p, z) in float32 -> float64 === */\n"
-".visible .entry vec_dot_f32(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_a,\n"
-"    .param .u64 param_b,\n"
-"    .param .u64 param_out\n"
-")\n"
-"{\n"
-"    .shared .align 8 .b8 s_mem[2048];\n"
-"    .reg .pred %p<3>;\n"
-"    .reg .b32 %r<10>;\n"
-"    .reg .b64 %rd<12>;\n"
-"    .reg .f32 %f<3>;\n"
-"    .reg .f64 %fd<5>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    ld.param.u64 %rd1, [param_a];\n"
-"    ld.param.u64 %rd2, [param_b];\n"
-"    ld.param.u64 %rd3, [param_out];\n"
-"\n"
-"    mov.u32 %r2, %tid.x;\n"
-"    mov.u32 %r3, %ctaid.x;\n"
-"    mov.u32 %r4, %ntid.x;\n"
-"    mov.u32 %r5, %nctaid.x;\n"
-"    mad.lo.s32 %r6, %r3, %r4, %r2;\n"
-"    mul.lo.s32 %r7, %r4, %r5;\n"
-"\n"
-"    mov.f64 %fd1, 0d0000000000000000;\n"
-"    setp.ge.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_DOT32_REDUCE;\n"
-"\n"
-"L_DOT32_LOOP:\n"
-"    mul.wide.s32 %rd4, %r6, 4;\n"
-"    add.u64 %rd5, %rd1, %rd4;\n"
-"    add.u64 %rd6, %rd2, %rd4;\n"
-"    ld.global.nc.f32 %f1, [%rd5];\n"
-"    ld.global.nc.f32 %f2, [%rd6];\n"
-"    cvt.f64.f32 %fd2, %f1;\n"
-"    cvt.f64.f32 %fd3, %f2;\n"
-"    fma.rn.f64 %fd1, %fd2, %fd3, %fd1;\n"
-"    add.s32 %r6, %r6, %r7;\n"
-"    setp.lt.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_DOT32_LOOP;\n"
-"\n"
-"L_DOT32_REDUCE:\n"
-"    mov.u64 %rd7, s_mem;\n"
-"    mul.wide.u32 %rd8, %r2, 8;\n"
-"    add.u64 %rd9, %rd7, %rd8;\n"
-"    st.shared.f64 [%rd9], %fd1;\n"
-"    bar.sync 0;\n"
-"\n"
-"    mov.u32 %r8, 128;\n"
-"L_DOT32_TREE:\n"
-"    setp.ge.u32 %p2, %r2, %r8;\n"
-"    @%p2 bra L_DOT32_SYNC;\n"
-"    mul.wide.u32 %rd10, %r8, 8;\n"
-"    add.u64 %rd10, %rd9, %rd10;\n"
-"    ld.shared.f64 %fd4, [%rd10];\n"
-"    ld.shared.f64 %fd1, [%rd9];\n"
-"    add.f64 %fd1, %fd1, %fd4;\n"
-"    st.shared.f64 [%rd9], %fd1;\n"
-"L_DOT32_SYNC:\n"
-"    bar.sync 0;\n"
-"    shr.u32 %r8, %r8, 1;\n"
-"    setp.gt.u32 %p2, %r8, 0;\n"
-"    @%p2 bra L_DOT32_TREE;\n"
-"\n"
-"    setp.ne.u32 %p1, %r2, 0;\n"
-"    @%p1 bra L_DOT32_EXIT;\n"
-"    ld.shared.f64 %fd1, [%rd7];\n"
-"    mul.wide.u32 %rd11, %r3, 8;\n"
-"    add.u64 %rd11, %rd3, %rd11;\n"
-"    st.global.f64 [%rd11], %fd1;\n"
-"L_DOT32_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 2b. Partial dot product (p, z) in float64 === */\n"
-".visible .entry vec_dot_f64(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_a,\n"
-"    .param .u64 param_b,\n"
-"    .param .u64 param_out\n"
-")\n"
-"{\n"
-"    .shared .align 8 .b8 s_mem[2048];\n"
-"    .reg .pred %p<3>;\n"
-"    .reg .b32 %r<10>;\n"
-"    .reg .b64 %rd<12>;\n"
-"    .reg .f64 %fd<5>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    ld.param.u64 %rd1, [param_a];\n"
-"    ld.param.u64 %rd2, [param_b];\n"
-"    ld.param.u64 %rd3, [param_out];\n"
-"\n"
-"    mov.u32 %r2, %tid.x;\n"
-"    mov.u32 %r3, %ctaid.x;\n"
-"    mov.u32 %r4, %ntid.x;\n"
-"    mov.u32 %r5, %nctaid.x;\n"
-"    mad.lo.s32 %r6, %r3, %r4, %r2;\n"
-"    mul.lo.s32 %r7, %r4, %r5;\n"
-"\n"
-"    mov.f64 %fd1, 0d0000000000000000;\n"
-"    setp.ge.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_DOT64_REDUCE;\n"
-"\n"
-"L_DOT64_LOOP:\n"
-"    mul.wide.s32 %rd4, %r6, 8;\n"
-"    add.u64 %rd5, %rd1, %rd4;\n"
-"    add.u64 %rd6, %rd2, %rd4;\n"
-"    ld.global.nc.f64 %fd2, [%rd5];\n"
-"    ld.global.nc.f64 %fd3, [%rd6];\n"
-"    fma.rn.f64 %fd1, %fd2, %fd3, %fd1;\n"
-"    add.s32 %r6, %r6, %r7;\n"
-"    setp.lt.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_DOT64_LOOP;\n"
-"\n"
-"L_DOT64_REDUCE:\n"
-"    mov.u64 %rd7, s_mem;\n"
-"    mul.wide.u32 %rd8, %r2, 8;\n"
-"    add.u64 %rd9, %rd7, %rd8;\n"
-"    st.shared.f64 [%rd9], %fd1;\n"
-"    bar.sync 0;\n"
-"\n"
-"    mov.u32 %r8, 128;\n"
-"L_DOT64_TREE:\n"
-"    setp.ge.u32 %p2, %r2, %r8;\n"
-"    @%p2 bra L_DOT64_SYNC;\n"
-"    mul.wide.u32 %rd10, %r8, 8;\n"
-"    add.u64 %rd10, %rd9, %rd10;\n"
-"    ld.shared.f64 %fd4, [%rd10];\n"
-"    ld.shared.f64 %fd1, [%rd9];\n"
-"    add.f64 %fd1, %fd1, %fd4;\n"
-"    st.shared.f64 [%rd9], %fd1;\n"
-"L_DOT64_SYNC:\n"
-"    bar.sync 0;\n"
-"    shr.u32 %r8, %r8, 1;\n"
-"    setp.gt.u32 %p2, %r8, 0;\n"
-"    @%p2 bra L_DOT64_TREE;\n"
-"\n"
-"    setp.ne.u32 %p1, %r2, 0;\n"
-"    @%p1 bra L_DOT64_EXIT;\n"
-"    ld.shared.f64 %fd1, [%rd7];\n"
-"    mul.wide.u32 %rd11, %r3, 8;\n"
-"    add.u64 %rd11, %rd3, %rd11;\n"
-"    st.global.f64 [%rd11], %fd1;\n"
-"L_DOT64_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 3. Single-block final reduction of pz and computation of qk = rr / pz === */\n"
-".visible .entry finish_dot_pz(\n"
-"    .param .u32 param_nblocks,\n"
-"    .param .u64 param_buf,\n"
-"    .param .u64 param_state\n"
-")\n"
-"{\n"
-"    .shared .align 8 .b8 s_pz[512];\n"
-"    .reg .pred %p<3>;\n"
-"    .reg .b32 %r<6>;\n"
-"    .reg .b64 %rd<8>;\n"
-"    .reg .f64 %fd<5>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_nblocks];\n"
-"    ld.param.u64 %rd1, [param_buf];\n"
-"    ld.param.u64 %rd2, [param_state];\n"
-"\n"
-"    mov.u32 %r2, %tid.x;\n"
-"    mov.f64 %fd1, 0d0000000000000000;\n"
-"    setp.ge.u32 %p1, %r2, %r1;\n"
-"    @%p1 bra L_FPZ_STORE;\n"
-"    mul.wide.u32 %rd3, %r2, 8;\n"
-"    add.u64 %rd3, %rd1, %rd3;\n"
-"    ld.global.f64 %fd1, [%rd3];\n"
-"L_FPZ_STORE:\n"
-"    mov.u64 %rd4, s_pz;\n"
-"    mul.wide.u32 %rd5, %r2, 8;\n"
-"    add.u64 %rd6, %rd4, %rd5;\n"
-"    st.shared.f64 [%rd6], %fd1;\n"
-"    bar.sync 0;\n"
-"\n"
-"    mov.u32 %r3, 32;\n"
-"L_FPZ_TREE:\n"
-"    setp.ge.u32 %p2, %r2, %r3;\n"
-"    @%p2 bra L_FPZ_SYNC;\n"
-"    mul.wide.u32 %rd7, %r3, 8;\n"
-"    add.u64 %rd7, %rd6, %rd7;\n"
-"    ld.shared.f64 %fd2, [%rd7];\n"
-"    ld.shared.f64 %fd1, [%rd6];\n"
-"    add.f64 %fd1, %fd1, %fd2;\n"
-"    st.shared.f64 [%rd6], %fd1;\n"
-"L_FPZ_SYNC:\n"
-"    bar.sync 0;\n"
-"    shr.u32 %r3, %r3, 1;\n"
-"    setp.gt.u32 %p2, %r3, 0;\n"
-"    @%p2 bra L_FPZ_TREE;\n"
-"\n"
-"    setp.ne.u32 %p1, %r2, 0;\n"
-"    @%p1 bra L_FPZ_EXIT;\n"
-"    ld.shared.f64 %fd1, [%rd4];\n"
-"    st.global.f64 [%rd2+8], %fd1;\n"
-"    ld.global.f64 %fd3, [%rd2];\n"
-"    div.rn.f64 %fd4, %fd3, %fd1;\n"
-"    st.global.f64 [%rd2+16], %fd4;\n"
-"L_FPZ_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 4a. Fused x += qk*p, r -= qk*z, and partial (r, r) & max|r| in float32 === */\n"
-".visible .entry cg_axpy_r_reduce_f32(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_state,\n"
-"    .param .u64 param_x,\n"
-"    .param .u64 param_r,\n"
-"    .param .u64 param_p,\n"
-"    .param .u64 param_z,\n"
-"    .param .u64 param_out_rr,\n"
-"    .param .u64 param_out_ram\n"
-")\n"
-"{\n"
-"    .shared .align 8 .b8 s_rr[2048];\n"
-"    .shared .align 8 .b8 s_ram[2048];\n"
-"    .reg .pred %p<4>;\n"
-"    .reg .b32 %r<10>;\n"
-"    .reg .b64 %rd<18>;\n"
-"    .reg .f32 %f<8>;\n"
-"    .reg .f64 %fd<8>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    ld.param.u64 %rd1, [param_state];\n"
-"    ld.param.u64 %rd2, [param_x];\n"
-"    ld.param.u64 %rd3, [param_r];\n"
-"    ld.param.u64 %rd4, [param_p];\n"
-"    ld.param.u64 %rd5, [param_z];\n"
-"    ld.param.u64 %rd6, [param_out_rr];\n"
-"    ld.param.u64 %rd7, [param_out_ram];\n"
-"\n"
-"    ld.global.f64 %fd1, [%rd1+16];\n"
-"    cvt.rn.f32.f64 %f1, %fd1;\n"
-"    neg.f32 %f2, %f1;\n"
-"\n"
-"    mov.u32 %r2, %tid.x;\n"
-"    mov.u32 %r3, %ctaid.x;\n"
-"    mov.u32 %r4, %ntid.x;\n"
-"    mov.u32 %r5, %nctaid.x;\n"
-"    mad.lo.s32 %r6, %r3, %r4, %r2;\n"
-"    mul.lo.s32 %r7, %r4, %r5;\n"
-"\n"
-"    mov.f64 %fd2, 0d0000000000000000;\n"
-"    mov.f64 %fd3, 0d0000000000000000;\n"
-"    setp.ge.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_AXPY32_REDUCE;\n"
-"\n"
-"L_AXPY32_LOOP:\n"
-"    mul.wide.s32 %rd8, %r6, 4;\n"
-"    add.u64 %rd9, %rd2, %rd8;\n"
-"    add.u64 %rd10, %rd3, %rd8;\n"
-"    add.u64 %rd11, %rd4, %rd8;\n"
-"    add.u64 %rd12, %rd5, %rd8;\n"
-"\n"
-"    ld.global.f32 %f3, [%rd9];\n"
-"    ld.global.f32 %f4, [%rd10];\n"
-"    ld.global.nc.f32 %f5, [%rd11];\n"
-"    ld.global.nc.f32 %f6, [%rd12];\n"
-"\n"
-"    fma.rn.f32 %f3, %f1, %f5, %f3;\n"
-"    fma.rn.f32 %f4, %f2, %f6, %f4;\n"
-"\n"
-"    st.global.f32 [%rd9], %f3;\n"
-"    st.global.f32 [%rd10], %f4;\n"
-"\n"
-"    cvt.f64.f32 %fd4, %f4;\n"
-"    fma.rn.f64 %fd2, %fd4, %fd4, %fd2;\n"
-"    abs.f64 %fd5, %fd4;\n"
-"    max.f64 %fd3, %fd3, %fd5;\n"
-"\n"
-"    add.s32 %r6, %r6, %r7;\n"
-"    setp.lt.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_AXPY32_LOOP;\n"
-"\n"
-"L_AXPY32_REDUCE:\n"
-"    mov.u64 %rd13, s_rr;\n"
-"    mov.u64 %rd14, s_ram;\n"
-"    mul.wide.u32 %rd15, %r2, 8;\n"
-"    add.u64 %rd13, %rd13, %rd15;\n"
-"    add.u64 %rd14, %rd14, %rd15;\n"
-"    st.shared.f64 [%rd13], %fd2;\n"
-"    st.shared.f64 [%rd14], %fd3;\n"
-"    bar.sync 0;\n"
-"\n"
-"    mov.u32 %r8, 128;\n"
-"L_AXPY32_TREE:\n"
-"    setp.ge.u32 %p2, %r2, %r8;\n"
-"    @%p2 bra L_AXPY32_SYNC;\n"
-"    mul.wide.u32 %rd16, %r8, 8;\n"
-"    add.u64 %rd17, %rd13, %rd16;\n"
-"    ld.shared.f64 %fd6, [%rd17];\n"
-"    ld.shared.f64 %fd2, [%rd13];\n"
-"    add.f64 %fd2, %fd2, %fd6;\n"
-"    st.shared.f64 [%rd13], %fd2;\n"
-"\n"
-"    add.u64 %rd17, %rd14, %rd16;\n"
-"    ld.shared.f64 %fd7, [%rd17];\n"
-"    ld.shared.f64 %fd3, [%rd14];\n"
-"    max.f64 %fd3, %fd3, %fd7;\n"
-"    st.shared.f64 [%rd14], %fd3;\n"
-"L_AXPY32_SYNC:\n"
-"    bar.sync 0;\n"
-"    shr.u32 %r8, %r8, 1;\n"
-"    setp.gt.u32 %p2, %r8, 0;\n"
-"    @%p2 bra L_AXPY32_TREE;\n"
-"\n"
-"    setp.ne.u32 %p1, %r2, 0;\n"
-"    @%p1 bra L_AXPY32_EXIT;\n"
-"    mov.u64 %rd13, s_rr;\n"
-"    mov.u64 %rd14, s_ram;\n"
-"    ld.shared.f64 %fd2, [%rd13];\n"
-"    ld.shared.f64 %fd3, [%rd14];\n"
-"    mul.wide.u32 %rd15, %r3, 8;\n"
-"    add.u64 %rd16, %rd6, %rd15;\n"
-"    add.u64 %rd17, %rd7, %rd15;\n"
-"    st.global.f64 [%rd16], %fd2;\n"
-"    st.global.f64 [%rd17], %fd3;\n"
-"L_AXPY32_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 4b. Fused x += qk*p, r -= qk*z, and partial (r, r) & max|r| in float64 === */\n"
-".visible .entry cg_axpy_r_reduce_f64(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_state,\n"
-"    .param .u64 param_x,\n"
-"    .param .u64 param_r,\n"
-"    .param .u64 param_p,\n"
-"    .param .u64 param_z,\n"
-"    .param .u64 param_out_rr,\n"
-"    .param .u64 param_out_ram\n"
-")\n"
-"{\n"
-"    .shared .align 8 .b8 s_rr[2048];\n"
-"    .shared .align 8 .b8 s_ram[2048];\n"
-"    .reg .pred %p<4>;\n"
-"    .reg .b32 %r<10>;\n"
-"    .reg .b64 %rd<18>;\n"
-"    .reg .f64 %fd<12>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    ld.param.u64 %rd1, [param_state];\n"
-"    ld.param.u64 %rd2, [param_x];\n"
-"    ld.param.u64 %rd3, [param_r];\n"
-"    ld.param.u64 %rd4, [param_p];\n"
-"    ld.param.u64 %rd5, [param_z];\n"
-"    ld.param.u64 %rd6, [param_out_rr];\n"
-"    ld.param.u64 %rd7, [param_out_ram];\n"
-"\n"
-"    ld.global.f64 %fd1, [%rd1+16];\n"
-"    neg.f64 %fd8, %fd1;\n"
-"\n"
-"    mov.u32 %r2, %tid.x;\n"
-"    mov.u32 %r3, %ctaid.x;\n"
-"    mov.u32 %r4, %ntid.x;\n"
-"    mov.u32 %r5, %nctaid.x;\n"
-"    mad.lo.s32 %r6, %r3, %r4, %r2;\n"
-"    mul.lo.s32 %r7, %r4, %r5;\n"
-"\n"
-"    mov.f64 %fd2, 0d0000000000000000;\n"
-"    mov.f64 %fd3, 0d0000000000000000;\n"
-"    setp.ge.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_AXPY64_REDUCE;\n"
-"\n"
-"L_AXPY64_LOOP:\n"
-"    mul.wide.s32 %rd8, %r6, 8;\n"
-"    add.u64 %rd9, %rd2, %rd8;\n"
-"    add.u64 %rd10, %rd3, %rd8;\n"
-"    add.u64 %rd11, %rd4, %rd8;\n"
-"    add.u64 %rd12, %rd5, %rd8;\n"
-"\n"
-"    ld.global.f64 %fd9, [%rd9];\n"
-"    ld.global.f64 %fd4, [%rd10];\n"
-"    ld.global.nc.f64 %fd10, [%rd11];\n"
-"    ld.global.nc.f64 %fd11, [%rd12];\n"
-"\n"
-"    fma.rn.f64 %fd9, %fd1, %fd10, %fd9;\n"
-"    fma.rn.f64 %fd4, %fd8, %fd11, %fd4;\n"
-"\n"
-"    st.global.f64 [%rd9], %fd9;\n"
-"    st.global.f64 [%rd10], %fd4;\n"
-"\n"
-"    fma.rn.f64 %fd2, %fd4, %fd4, %fd2;\n"
-"    abs.f64 %fd5, %fd4;\n"
-"    max.f64 %fd3, %fd3, %fd5;\n"
-"\n"
-"    add.s32 %r6, %r6, %r7;\n"
-"    setp.lt.s32 %p1, %r6, %r1;\n"
-"    @%p1 bra L_AXPY64_LOOP;\n"
-"\n"
-"L_AXPY64_REDUCE:\n"
-"    mov.u64 %rd13, s_rr;\n"
-"    mov.u64 %rd14, s_ram;\n"
-"    mul.wide.u32 %rd15, %r2, 8;\n"
-"    add.u64 %rd13, %rd13, %rd15;\n"
-"    add.u64 %rd14, %rd14, %rd15;\n"
-"    st.shared.f64 [%rd13], %fd2;\n"
-"    st.shared.f64 [%rd14], %fd3;\n"
-"    bar.sync 0;\n"
-"\n"
-"    mov.u32 %r8, 128;\n"
-"L_AXPY64_TREE:\n"
-"    setp.ge.u32 %p2, %r2, %r8;\n"
-"    @%p2 bra L_AXPY64_SYNC;\n"
-"    mul.wide.u32 %rd16, %r8, 8;\n"
-"    add.u64 %rd17, %rd13, %rd16;\n"
-"    ld.shared.f64 %fd6, [%rd17];\n"
-"    ld.shared.f64 %fd2, [%rd13];\n"
-"    add.f64 %fd2, %fd2, %fd6;\n"
-"    st.shared.f64 [%rd13], %fd2;\n"
-"\n"
-"    add.u64 %rd17, %rd14, %rd16;\n"
-"    ld.shared.f64 %fd7, [%rd17];\n"
-"    ld.shared.f64 %fd3, [%rd14];\n"
-"    max.f64 %fd3, %fd3, %fd7;\n"
-"    st.shared.f64 [%rd14], %fd3;\n"
-"L_AXPY64_SYNC:\n"
-"    bar.sync 0;\n"
-"    shr.u32 %r8, %r8, 1;\n"
-"    setp.gt.u32 %p2, %r8, 0;\n"
-"    @%p2 bra L_AXPY64_TREE;\n"
-"\n"
-"    setp.ne.u32 %p1, %r2, 0;\n"
-"    @%p1 bra L_AXPY64_EXIT;\n"
-"    mov.u64 %rd13, s_rr;\n"
-"    mov.u64 %rd14, s_ram;\n"
-"    ld.shared.f64 %fd2, [%rd13];\n"
-"    ld.shared.f64 %fd3, [%rd14];\n"
-"    mul.wide.u32 %rd15, %r3, 8;\n"
-"    add.u64 %rd16, %rd6, %rd15;\n"
-"    add.u64 %rd17, %rd7, %rd15;\n"
-"    st.global.f64 [%rd16], %fd2;\n"
-"    st.global.f64 [%rd17], %fd3;\n"
-"L_AXPY64_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 5. Single-block final reduction of rr_new and ram, computing ekm1 = rr_new / rr === */\n"
-".visible .entry finish_axpy_reduce(\n"
-"    .param .u32 param_nblocks,\n"
-"    .param .u64 param_buf_rr,\n"
-"    .param .u64 param_buf_ram,\n"
-"    .param .u64 param_state\n"
-")\n"
-"{\n"
-"    .shared .align 8 .b8 s_rr[512];\n"
-"    .shared .align 8 .b8 s_ram[512];\n"
-"    .reg .pred %p<3>;\n"
-"    .reg .b32 %r<6>;\n"
-"    .reg .b64 %rd<12>;\n"
-"    .reg .f64 %fd<7>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_nblocks];\n"
-"    ld.param.u64 %rd1, [param_buf_rr];\n"
-"    ld.param.u64 %rd2, [param_buf_ram];\n"
-"    ld.param.u64 %rd3, [param_state];\n"
-"\n"
-"    mov.u32 %r2, %tid.x;\n"
-"    mov.f64 %fd1, 0d0000000000000000;\n"
-"    mov.f64 %fd2, 0d0000000000000000;\n"
-"    setp.ge.u32 %p1, %r2, %r1;\n"
-"    @%p1 bra L_FRR_STORE;\n"
-"    mul.wide.u32 %rd4, %r2, 8;\n"
-"    add.u64 %rd5, %rd1, %rd4;\n"
-"    add.u64 %rd6, %rd2, %rd4;\n"
-"    ld.global.f64 %fd1, [%rd5];\n"
-"    ld.global.f64 %fd2, [%rd6];\n"
-"L_FRR_STORE:\n"
-"    mov.u64 %rd7, s_rr;\n"
-"    mov.u64 %rd8, s_ram;\n"
-"    mul.wide.u32 %rd4, %r2, 8;\n"
-"    add.u64 %rd7, %rd7, %rd4;\n"
-"    add.u64 %rd8, %rd8, %rd4;\n"
-"    st.shared.f64 [%rd7], %fd1;\n"
-"    st.shared.f64 [%rd8], %fd2;\n"
-"    bar.sync 0;\n"
-"\n"
-"    mov.u32 %r3, 32;\n"
-"L_FRR_TREE:\n"
-"    setp.ge.u32 %p2, %r2, %r3;\n"
-"    @%p2 bra L_FRR_SYNC;\n"
-"    mul.wide.u32 %rd9, %r3, 8;\n"
-"    add.u64 %rd10, %rd7, %rd9;\n"
-"    ld.shared.f64 %fd3, [%rd10];\n"
-"    ld.shared.f64 %fd1, [%rd7];\n"
-"    add.f64 %fd1, %fd1, %fd3;\n"
-"    st.shared.f64 [%rd7], %fd1;\n"
-"\n"
-"    add.u64 %rd10, %rd8, %rd9;\n"
-"    ld.shared.f64 %fd4, [%rd10];\n"
-"    ld.shared.f64 %fd2, [%rd8];\n"
-"    max.f64 %fd2, %fd2, %fd4;\n"
-"    st.shared.f64 [%rd8], %fd2;\n"
-"L_FRR_SYNC:\n"
-"    bar.sync 0;\n"
-"    shr.u32 %r3, %r3, 1;\n"
-"    setp.gt.u32 %p2, %r3, 0;\n"
-"    @%p2 bra L_FRR_TREE;\n"
-"\n"
-"    setp.ne.u32 %p1, %r2, 0;\n"
-"    @%p1 bra L_FRR_EXIT;\n"
-"    mov.u64 %rd7, s_rr;\n"
-"    mov.u64 %rd8, s_ram;\n"
-"    ld.shared.f64 %fd1, [%rd7];\n"
-"    ld.shared.f64 %fd2, [%rd8];\n"
-"    ld.global.f64 %fd5, [%rd3];\n"
-"    div.rn.f64 %fd6, %fd1, %fd5;\n"
-"    st.global.f64 [%rd3], %fd1;\n"
-"    st.global.f64 [%rd3+24], %fd6;\n"
-"    st.global.f64 [%rd3+32], %fd2;\n"
-"L_FRR_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 6a. Vector update p = r + ekm1 * p in float32 === */\n"
-".visible .entry cg_xpay_f32(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_state,\n"
-"    .param .u64 param_r,\n"
-"    .param .u64 param_p\n"
-")\n"
-"{\n"
-"    .reg .pred %p1;\n"
-"    .reg .b32 %r<6>;\n"
-"    .reg .b64 %rd<7>;\n"
-"    .reg .f32 %f<4>;\n"
-"    .reg .f64 %fd1;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    mov.u32 %r2, %ctaid.x;\n"
-"    mov.u32 %r3, %ntid.x;\n"
-"    mov.u32 %r4, %tid.x;\n"
-"    mad.lo.s32 %r5, %r2, %r3, %r4;\n"
-"    setp.ge.s32 %p1, %r5, %r1;\n"
-"    @%p1 bra L_XPAY32_EXIT;\n"
-"\n"
-"    ld.param.u64 %rd1, [param_state];\n"
-"    ld.param.u64 %rd2, [param_r];\n"
-"    ld.param.u64 %rd3, [param_p];\n"
-"\n"
-"    ld.global.f64 %fd1, [%rd1+24];\n"
-"    cvt.rn.f32.f64 %f1, %fd1;\n"
-"    mul.wide.s32 %rd4, %r5, 4;\n"
-"    add.u64 %rd5, %rd2, %rd4;\n"
-"    add.u64 %rd6, %rd3, %rd4;\n"
-"    ld.global.nc.f32 %f2, [%rd5];\n"
-"    ld.global.f32 %f3, [%rd6];\n"
-"    fma.rn.f32 %f3, %f1, %f3, %f2;\n"
-"    st.global.f32 [%rd6], %f3;\n"
-"L_XPAY32_EXIT:\n"
-"    ret;\n"
-"}\n"
-"\n"
-"/* === 6b. Vector update p = r + ekm1 * p in float64 === */\n"
-".visible .entry cg_xpay_f64(\n"
-"    .param .u32 param_n,\n"
-"    .param .u64 param_state,\n"
-"    .param .u64 param_r,\n"
-"    .param .u64 param_p\n"
-")\n"
-"{\n"
-"    .reg .pred %p1;\n"
-"    .reg .b32 %r<6>;\n"
-"    .reg .b64 %rd<7>;\n"
-"    .reg .f64 %fd<4>;\n"
-"\n"
-"    ld.param.u32 %r1, [param_n];\n"
-"    mov.u32 %r2, %ctaid.x;\n"
-"    mov.u32 %r3, %ntid.x;\n"
-"    mov.u32 %r4, %tid.x;\n"
-"    mad.lo.s32 %r5, %r2, %r3, %r4;\n"
-"    setp.ge.s32 %p1, %r5, %r1;\n"
-"    @%p1 bra L_XPAY64_EXIT;\n"
-"\n"
-"    ld.param.u64 %rd1, [param_state];\n"
-"    ld.param.u64 %rd2, [param_r];\n"
-"    ld.param.u64 %rd3, [param_p];\n"
-"\n"
-"    ld.global.f64 %fd1, [%rd1+24];\n"
-"    mul.wide.s32 %rd4, %r5, 8;\n"
-"    add.u64 %rd5, %rd2, %rd4;\n"
-"    add.u64 %rd6, %rd3, %rd4;\n"
-"    ld.global.nc.f64 %fd2, [%rd5];\n"
-"    ld.global.f64 %fd3, [%rd6];\n"
-"    fma.rn.f64 %fd3, %fd1, %fd3, %fd2;\n"
-"    st.global.f64 [%rd6], %fd3;\n"
-"L_XPAY64_EXIT:\n"
-"    ret;\n"
-"}\n";
-
-static int init_cuda_driver(void) {
-  if (cuda_init_state != 0) return (cuda_init_state == 1);
-
-  const char *disable_gpu = getenv("CCX_NO_GPU");
-  if (disable_gpu && atoi(disable_gpu) != 0) {
-    cuda_init_state = -1;
-    return 0;
-  }
+typedef cl_int (*fn_clGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
+typedef cl_int (*fn_clGetDeviceIDs)(cl_platform_id, cl_uint, cl_uint, cl_device_id *, cl_uint *);
+typedef cl_int (*fn_clGetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
+typedef cl_context (*fn_clCreateContext)(const cl_context_properties *, cl_uint,
+                                         const cl_device_id *, void *, void *, cl_int *);
+typedef cl_command_queue (*fn_clCreateCommandQueue)(cl_context, cl_device_id, cl_ulong, cl_int *);
+typedef cl_program (*fn_clCreateProgramWithSource)(cl_context, cl_uint, const char **,
+                                                   const size_t *, cl_int *);
+typedef cl_int (*fn_clBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *,
+                                    void *, void *);
+typedef cl_int (*fn_clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void *, size_t *);
+typedef cl_kernel (*fn_clCreateKernel)(cl_program, const char *, cl_int *);
+typedef cl_int (*fn_clSetKernelArg)(cl_kernel, cl_uint, size_t, const void *);
+typedef cl_mem (*fn_clCreateBuffer)(cl_context, cl_ulong, size_t, void *, cl_int *);
+typedef cl_int (*fn_clReleaseMemObject)(cl_mem);
+typedef cl_int (*fn_clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t,
+                                          const void *, cl_uint, const void *, void *);
+typedef cl_int (*fn_clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t,
+                                         void *, cl_uint, const void *, void *);
+typedef cl_int (*fn_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint,
+                                            const size_t *, const size_t *, const size_t *,
+                                            cl_uint, const void *, void *);
+typedef cl_int (*fn_clFinish)(cl_command_queue);
+typedef cl_int (*fn_clReleaseKernel)(cl_kernel);
+typedef cl_int (*fn_clReleaseProgram)(cl_program);
+typedef cl_int (*fn_clReleaseCommandQueue)(cl_command_queue);
+typedef cl_int (*fn_clReleaseContext)(cl_context);
 
 #ifdef _WIN32
-  HMODULE hCuda = LoadLibraryA("nvcuda.dll");
-  if (!hCuda) {
-    cuda_init_state = -1;
-    return 0;
-  }
-
-  f_cuInit = (pfn_cuInit)GetProcAddress(hCuda, "cuInit");
-  f_cuDeviceGet = (pfn_cuDeviceGet)GetProcAddress(hCuda, "cuDeviceGet");
-  f_cuDeviceGetName = (pfn_cuDeviceGetName)GetProcAddress(hCuda, "cuDeviceGetName");
-  f_cuCtxCreate = (pfn_cuCtxCreate)GetProcAddress(hCuda, "cuCtxCreate_v2");
-  f_cuCtxSetCurrent = (pfn_cuCtxSetCurrent)GetProcAddress(hCuda, "cuCtxSetCurrent");
-  f_cuModuleLoadDataEx = (pfn_cuModuleLoadDataEx)GetProcAddress(hCuda, "cuModuleLoadDataEx");
-  f_cuModuleGetFunction = (pfn_cuModuleGetFunction)GetProcAddress(hCuda, "cuModuleGetFunction");
-  f_cuMemAlloc = (pfn_cuMemAlloc)GetProcAddress(hCuda, "cuMemAlloc_v2");
-  f_cuMemFree = (pfn_cuMemFree)GetProcAddress(hCuda, "cuMemFree_v2");
-  f_cuMemcpyHtoD = (pfn_cuMemcpyHtoD)GetProcAddress(hCuda, "cuMemcpyHtoD_v2");
-  f_cuMemcpyDtoH = (pfn_cuMemcpyDtoH)GetProcAddress(hCuda, "cuMemcpyDtoH_v2");
-  f_cuMemsetD32 = (pfn_cuMemsetD32)GetProcAddress(hCuda, "cuMemsetD32_v2");
-  f_cuLaunchKernel = (pfn_cuLaunchKernel)GetProcAddress(hCuda, "cuLaunchKernel");
-  f_cuCtxSynchronize = (pfn_cuCtxSynchronize)GetProcAddress(hCuda, "cuCtxSynchronize");
-
-  if (!f_cuInit || !f_cuDeviceGet || !f_cuCtxCreate || !f_cuModuleLoadDataEx ||
-      !f_cuModuleGetFunction || !f_cuMemAlloc || !f_cuMemFree ||
-      !f_cuMemcpyHtoD || !f_cuMemcpyDtoH || !f_cuLaunchKernel || !f_cuCtxSynchronize) {
-    cuda_init_state = -1;
-    return 0;
-  }
-
-  if (f_cuInit(0) != CUDA_SUCCESS) {
-    cuda_init_state = -1;
-    return 0;
-  }
-  CUdevice dev = 0;
-  if (f_cuDeviceGet(&dev, 0) != CUDA_SUCCESS) {
-    cuda_init_state = -1;
-    return 0;
-  }
-  if (f_cuDeviceGetName) {
-    f_cuDeviceGetName(cuda_dev_name, sizeof(cuda_dev_name), dev);
-  }
-  if (f_cuCtxCreate(&cuda_ctx, 0, dev) != CUDA_SUCCESS) {
-    cuda_init_state = -1;
-    return 0;
-  }
-
-  char jit_log[4096];
-  jit_log[0] = '\0';
-  int jit_opts[2] = { 3 /* CU_JIT_ERROR_LOG_BUFFER */, 4 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */ };
-  void *jit_vals[2] = { (void*)jit_log, (void*)(size_t)sizeof(jit_log) };
-  CUresult res = f_cuModuleLoadDataEx(&cuda_mod, cuda_ptx_src, 2, jit_opts, jit_vals);
-  if (res != CUDA_SUCCESS) {
-    fprintf(stderr, "[GPU] cuModuleLoadDataEx failed (%d): %s\n", res, jit_log);
-    cuda_init_state = -1;
-    return 0;
-  }
-
-  if (f_cuModuleGetFunction(&fn_spmv_f32, cuda_mod, "csr_spmv_subwarp8_f32") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_dot_f32, cuda_mod, "vec_dot_f32") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_finish_pz, cuda_mod, "finish_dot_pz") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_axpy_r_reduce_f32, cuda_mod, "cg_axpy_r_reduce_f32") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_finish_rr, cuda_mod, "finish_axpy_reduce") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_xpay_f32, cuda_mod, "cg_xpay_f32") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_spmv_f64, cuda_mod, "csr_spmv_subwarp8_f64") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_dot_f64, cuda_mod, "vec_dot_f64") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_axpy_r_reduce_f64, cuda_mod, "cg_axpy_r_reduce_f64") != CUDA_SUCCESS ||
-      f_cuModuleGetFunction(&fn_xpay_f64, cuda_mod, "cg_xpay_f64") != CUDA_SUCCESS) {
-    fprintf(stderr, "[GPU] cuModuleGetFunction failed\n");
-    cuda_init_state = -1;
-    return 0;
-  }
-  cuda_init_state = 1;
-  return 1;
+static void *ocl_open_lib(void) {
+  return (void *)LoadLibraryA("OpenCL.dll");
+}
+static void *ocl_get_sym(void *lib, const char *name) {
+  return (void *)GetProcAddress((HMODULE)lib, name);
+}
 #else
-  cuda_init_state = -1;
-  return 0;
+static void *ocl_open_lib(void) {
+  void *h = dlopen("libOpenCL.so.1", RTLD_NOW | RTLD_GLOBAL);
+  if (!h) h = dlopen("libOpenCL.so", RTLD_NOW | RTLD_GLOBAL);
+  return h;
+}
+static void *ocl_get_sym(void *lib, const char *name) {
+  return dlsym(lib, name);
+}
 #endif
+
+#define WG_SIZE 256
+#define SELL_CS 32
+#define OCL_STATE_N 8
+
+/* device-side scalar state layout (double[8]) */
+#define ST_ALPHA 0
+#define ST_BETA  1
+#define ST_RR    2
+#define ST_PY    3
+#define ST_RAM   4
+#define ST_RRNEW 5
+#define ST_BNORM 6
+
+/* =====================================================================================
+   OpenCL kernel source (runtime compiled)
+   ===================================================================================== */
+static const char *ocl_kernel_src =
+"#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+"#define CS 32\n"
+"#define WG 256\n"
+"\n"
+"/* SELL-32 SpMV y = A p and partial dot products p.y (one pass over A).            */\n"
+"/* Row i lives in slice s = i/CS, lane = i - s*CS; slot k = so[s] + j*CS + lane,  */\n"
+"/* slot 0 is the diagonal; padded slots carry value 0 and neighbour 0.            */\n"
+"__kernel void k_pap64(int n, __global const int *so, __global const int *sw, __global const int *nbi,\n"
+"                      __global const double *val, __global const double *p, __global double *y,\n"
+"                      __global double *part) {\n"
+"  __local double sh[WG];\n"
+"  int i = get_global_id(0), l = get_local_id(0);\n"
+"  double t = 0.0;\n"
+"  if (i < n) {\n"
+"    int s = i >> 5, lane = i & 31;\n"
+"    int w = sw[s], base = so[s] + lane;\n"
+"    double sum = 0.0;\n"
+"    for (int j = 0; j < w; j++) { int k = base + (j << 5); sum += val[k] * p[nbi[k]]; }\n"
+"    y[i] = sum; t = p[i] * sum;\n"
+"  }\n"
+"  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  if (l == 0) part[get_group_id(0)] = sh[0];\n"
+"}\n"
+"\n"
+"__kernel void k_pap32(int n, __global const int *so, __global const int *sw, __global const int *nbi,\n"
+"                      __global const float *val, __global const double *p, __global double *y,\n"
+"                      __global double *part) {\n"
+"  __local double sh[WG];\n"
+"  int i = get_global_id(0), l = get_local_id(0);\n"
+"  double t = 0.0;\n"
+"  if (i < n) {\n"
+"    int s = i >> 5, lane = i & 31;\n"
+"    int w = sw[s], base = so[s] + lane;\n"
+"    double sum = 0.0;\n"
+"    for (int j = 0; j < w; j++) { int k = base + (j << 5); sum += (double)val[k] * p[nbi[k]]; }\n"
+"    y[i] = sum; t = p[i] * sum;\n"
+"  }\n"
+"  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  if (l == 0) part[get_group_id(0)] = sh[0];\n"
+"}\n"
+"\n"
+"/* reduce p.y partials -> py, alpha = rr / py                                          */\n"
+"__kernel void k_fin_alpha(int ng, __global const double *part, __global double *s) {\n"
+"  __local double sh[WG];\n"
+"  int l = get_local_id(0); double t = 0.0;\n"
+"  for (int k = l; k < ng; k += WG) t += part[k];\n"
+"  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  if (l == 0) { double py = sh[0]; s[3] = py; s[0] = (py > 0.0) ? s[2] / py : 0.0; }\n"
+"}\n"
+"\n"
+"/* x += alpha p; r -= alpha y; partial r.r and max|r|                                   */\n"
+"__kernel void k_xr(int n, __global const double *s, __global double *x, __global double *r,\n"
+"                   __global const double *p, __global const double *y,\n"
+"                   __global double *prr, __global double *pram) {\n"
+"  __local double sa[WG]; __local double sb[WG];\n"
+"  int i = get_global_id(0), l = get_local_id(0);\n"
+"  double rr = 0.0, rm = 0.0;\n"
+"  if (i < n) {\n"
+"    double a = s[0];\n"
+"    double ri = r[i] - a * y[i];\n"
+"    x[i] += a * p[i];\n"
+"    r[i] = ri; rr = ri * ri; rm = fabs(ri);\n"
+"  }\n"
+"  sa[l] = rr; sb[l] = rm; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) {\n"
+"    if (l < st) { sa[l] += sa[l + st]; sb[l] = fmax(sb[l], sb[l + st]); }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (l == 0) { int g = get_group_id(0); prr[g] = sa[0]; pram[g] = sb[0]; }\n"
+"}\n"
+"\n"
+"/* reduce r.r and max|r| -> beta = rr_new/rr_old, rr = rr_new                         */\n"
+"__kernel void k_fin_rr(int ng, __global const double *prr, __global const double *pram, __global double *s) {\n"
+"  __local double sa[WG]; __local double sb[WG];\n"
+"  int l = get_local_id(0); double t = 0.0, m = 0.0;\n"
+"  for (int k = l; k < ng; k += WG) { t += prr[k]; m = fmax(m, pram[k]); }\n"
+"  sa[l] = t; sb[l] = m; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) {\n"
+"    if (l < st) { sa[l] += sa[l + st]; sb[l] = fmax(sb[l], sb[l + st]); }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (l == 0) {\n"
+"    double rr = sa[0];\n"
+"    s[5] = rr; s[4] = sb[0];\n"
+"    s[1] = (rr > 0.0 && s[2] > 0.0) ? rr / s[2] : 0.0;\n"
+"    s[2] = rr;\n"
+"  }\n"
+"}\n"
+"\n"
+"/* p = r + beta p                                                                      */\n"
+"__kernel void k_pz(int n, __global const double *s, __global const double *r, __global double *p) {\n"
+"  int i = get_global_id(0); if (i >= n) return;\n"
+"  p[i] = r[i] + s[1] * p[i];\n"
+"}\n"
+"\n"
+"/* x = 0; p = b; partial b.b (b already in r)                                          */\n"
+"__kernel void k_init(int n, __global double *x, __global const double *r, __global double *p,\n"
+"                     __global double *part) {\n"
+"  __local double sh[WG];\n"
+"  int i = get_global_id(0), l = get_local_id(0);\n"
+"  double t = 0.0;\n"
+"  if (i < n) { double ri = r[i]; x[i] = 0.0; p[i] = ri; t = ri * ri; }\n"
+"  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  if (l == 0) part[get_group_id(0)] = sh[0];\n"
+"}\n"
+"\n"
+"__kernel void k_fin_init(int ng, __global const double *part, __global double *s) {\n"
+"  __local double sh[WG];\n"
+"  int l = get_local_id(0); double t = 0.0;\n"
+"  for (int k = l; k < ng; k += WG) t += part[k];\n"
+"  sh[l] = t; barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  for (int st = WG >> 1; st > 0; st >>= 1) { if (l < st) sh[l] += sh[l + st]; barrier(CLK_LOCAL_MEM_FENCE); }\n"
+"  if (l == 0) {\n"
+"    double rr = sh[0];\n"
+"    s[0] = 0.0; s[1] = 0.0; s[2] = rr; s[3] = 0.0; s[4] = 0.0; s[5] = rr; s[6] = sqrt(rr);\n"
+"  }\n"
+"}\n";
+
+/* =====================================================================================
+   OpenCL device state
+   ===================================================================================== */
+typedef struct {
+  int state; /* 0 = untried, 1 = ready, -1 = unavailable */
+  void *lib;
+  fn_clGetPlatformIDs p_clGetPlatformIDs;
+  fn_clGetDeviceIDs p_clGetDeviceIDs;
+  fn_clGetDeviceInfo p_clGetDeviceInfo;
+  fn_clCreateContext p_clCreateContext;
+  fn_clCreateCommandQueue p_clCreateCommandQueue;
+  fn_clCreateProgramWithSource p_clCreateProgramWithSource;
+  fn_clBuildProgram p_clBuildProgram;
+  fn_clGetProgramBuildInfo p_clGetProgramBuildInfo;
+  fn_clCreateKernel p_clCreateKernel;
+  fn_clSetKernelArg p_clSetKernelArg;
+  fn_clCreateBuffer p_clCreateBuffer;
+  fn_clReleaseMemObject p_clReleaseMemObject;
+  fn_clEnqueueWriteBuffer p_clEnqueueWriteBuffer;
+  fn_clEnqueueReadBuffer p_clEnqueueReadBuffer;
+  fn_clEnqueueNDRangeKernel p_clEnqueueNDRangeKernel;
+  fn_clFinish p_clFinish;
+  fn_clReleaseKernel p_clReleaseKernel;
+  cl_platform_id plat;
+  cl_device_id dev;
+  cl_context ctx;
+  cl_command_queue q;
+  cl_program prog;
+  cl_kernel k_pap64, k_pap32, k_fin_alpha, k_xr, k_fin_rr, k_pz, k_init, k_fin_init;
+  char devname[256];
+  char devver[128];
+  cl_uint cu;
+  cl_ulong globmem, maxalloc;
+  int fp64;
+  /* persistent device buffers, grown on demand */
+  cl_mem d_so, d_sw, d_nbi, d_val64, d_val32;
+  cl_mem d_x, d_r, d_p, d_y, d_prr, d_pram, d_state;
+  size_t c_so, c_sw, c_nbi, c_val64, c_val32;
+  size_t c_x, c_r, c_p, c_y, c_prr, c_pram, c_state;
+} OclState;
+
+static OclState g_ocl = {0};
+
+static int ocl_ensure_buf(cl_mem *buf, size_t *cap, size_t bytes) {
+  cl_int err = CL_SUCCESS;
+  if (*buf && *cap >= bytes) return 1;
+  if (*buf) { g_ocl.p_clReleaseMemObject(*buf); *buf = NULL; *cap = 0; }
+  if (bytes < 64) bytes = 64;
+  *buf = g_ocl.p_clCreateBuffer(g_ocl.ctx, CL_MEM_READ_WRITE, bytes, NULL, &err);
+  if (!*buf || err != CL_SUCCESS) { *buf = NULL; return 0; }
+  *cap = bytes;
+  return 1;
 }
 
-/* Lock-free parallel O(nzs) builder for the full symmetric diagonally-scaled CSR matrix A_scaled = D * A * D.
-   Uses per-thread column range buckets so every row's column indices are 100% sorted with zero atomic contention! */
-static void build_scaled_full_csr(const double *ad, const double *au, const ITG *icol, const ITG *irow,
-                                  ITG neq, ITG nzs, int nthreads,
-                                  double *d_scale, int *row_ptr, int *col_idx,
-                                  double *val_f64, float *val_f32) {
-  #pragma omp parallel for schedule(static) num_threads(nthreads)
-  for (ITG i = 0; i < neq; i++) {
-    double aii = fabs(ad[i]);
-    d_scale[i] = (aii > 0.0) ? (1.0 / sqrt(aii)) : 1.0;
-  }
+static int ocl_init(void) {
+  if (g_ocl.state != 0) return (g_ocl.state == 1);
+  g_ocl.state = -1;
 
-  ITG *col_offset = NULL;
-  int *thread_counts = NULL;
-  NNEW(col_offset, ITG, neq + 1);
-  NNEW(thread_counts, int, (size_t)nthreads * (size_t)neq);
+  const char *disable = getenv("CCX_NO_GPU");
+  if (disable && atoi(disable) != 0) return 0;
 
-  col_offset[0] = 0;
-  for (ITG i = 0; i < neq; i++) {
-    col_offset[i + 1] = col_offset[i] + icol[i];
-  }
+  g_ocl.lib = ocl_open_lib();
+  if (!g_ocl.lib) return 0;
 
-  /* Pass 1: Each thread t counts lower-triangular entries in its contiguous column chunk [c_start, c_end) */
-  #pragma omp parallel num_threads(nthreads)
-  {
-    int tid = omp_get_thread_num();
-    ITG c_start = ((ITG)tid * neq) / nthreads;
-    ITG c_end = ((ITG)(tid + 1) * neq) / nthreads;
-    int *my_counts = &thread_counts[(size_t)tid * (size_t)neq];
-    ITG k_start = col_offset[c_start];
-    ITG k_end = col_offset[c_end];
-    for (ITG k = k_start; k < k_end; k++) {
-      my_counts[irow[k] - 1]++;
+#define OCL_LOAD(field, sym) \
+  g_ocl.p_##field = (fn_##field)ocl_get_sym(g_ocl.lib, sym); \
+  if (!g_ocl.p_##field) return 0;
+  OCL_LOAD(clGetPlatformIDs, "clGetPlatformIDs");
+  OCL_LOAD(clGetDeviceIDs, "clGetDeviceIDs");
+  OCL_LOAD(clGetDeviceInfo, "clGetDeviceInfo");
+  OCL_LOAD(clCreateContext, "clCreateContext");
+  OCL_LOAD(clCreateCommandQueue, "clCreateCommandQueue");
+  OCL_LOAD(clCreateProgramWithSource, "clCreateProgramWithSource");
+  OCL_LOAD(clBuildProgram, "clBuildProgram");
+  OCL_LOAD(clGetProgramBuildInfo, "clGetProgramBuildInfo");
+  OCL_LOAD(clCreateKernel, "clCreateKernel");
+  OCL_LOAD(clSetKernelArg, "clSetKernelArg");
+  OCL_LOAD(clCreateBuffer, "clCreateBuffer");
+  OCL_LOAD(clReleaseMemObject, "clReleaseMemObject");
+  OCL_LOAD(clEnqueueWriteBuffer, "clEnqueueWriteBuffer");
+  OCL_LOAD(clEnqueueReadBuffer, "clEnqueueReadBuffer");
+  OCL_LOAD(clEnqueueNDRangeKernel, "clEnqueueNDRangeKernel");
+  OCL_LOAD(clFinish, "clFinish");
+  OCL_LOAD(clReleaseKernel, "clReleaseKernel");
+#undef OCL_LOAD
+
+  cl_uint nplat = 0;
+  if (g_ocl.p_clGetPlatformIDs(0, NULL, &nplat) != CL_SUCCESS || nplat == 0) return 0;
+  cl_platform_id plats[16];
+  if (nplat > 16) nplat = 16;
+  if (g_ocl.p_clGetPlatformIDs(nplat, plats, &nplat) != CL_SUCCESS) return 0;
+
+  const char *prefer = getenv("CCX_GPU_DEVICE");
+  cl_device_id best = NULL;
+  cl_uint best_cu = 0;
+  for (cl_uint p = 0; p < nplat; p++) {
+    cl_uint ndev = 0;
+    if (g_ocl.p_clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, 0, NULL, &ndev) != CL_SUCCESS || ndev == 0)
+      continue;
+    if (ndev > 64) ndev = 64;
+    cl_device_id devs[64];
+    if (g_ocl.p_clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, ndev, devs, &ndev) != CL_SUCCESS) continue;
+    for (cl_uint d = 0; d < ndev; d++) {
+      char name[256];
+      name[0] = '\0';
+      g_ocl.p_clGetDeviceInfo(devs[d], CL_DEVICE_NAME, sizeof(name), name, NULL);
+      cl_uint cu = 0;
+      g_ocl.p_clGetDeviceInfo(devs[d], CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cu), &cu, NULL);
+      int match = (!prefer || !prefer[0] || strstr(name, prefer) != NULL);
+      if (match && (!best || cu > best_cu)) { best = devs[d]; best_cu = cu; }
     }
   }
+  if (!best) return 0;
+  g_ocl.dev = best;
+  g_ocl.plat = NULL;
+  g_ocl.devname[0] = '\0';
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_NAME, sizeof(g_ocl.devname), g_ocl.devname, NULL);
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_VERSION, sizeof(g_ocl.devver), g_ocl.devver, NULL);
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(g_ocl.cu), &g_ocl.cu, NULL);
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(g_ocl.globmem), &g_ocl.globmem, NULL);
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(g_ocl.maxalloc), &g_ocl.maxalloc, NULL);
+  char ext[4096];
+  ext[0] = '\0';
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_EXTENSIONS, sizeof(ext), ext, NULL);
+  cl_ulong fpcfg = 0;
+  g_ocl.p_clGetDeviceInfo(best, CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(fpcfg), &fpcfg, NULL);
+  g_ocl.fp64 = (strstr(ext, "cl_khr_fp64") != NULL) || (fpcfg != 0);
+  if (!g_ocl.fp64) return 0;
 
-  /* Compute row lengths and per-thread write cursors in parallel */
-  #pragma omp parallel for schedule(static) num_threads(nthreads)
-  for (ITG r = 0; r < neq; r++) {
-    int sum = 0;
-    for (int t = 0; t < nthreads; t++) {
-      int c = thread_counts[(size_t)t * (size_t)neq + r];
-      thread_counts[(size_t)t * (size_t)neq + r] = sum;
-      sum += c;
-    }
-    row_ptr[r + 1] = sum + 1 + (int)icol[r];
+  cl_int err = CL_SUCCESS;
+  g_ocl.ctx = g_ocl.p_clCreateContext(NULL, 1, &best, NULL, NULL, &err);
+  if (!g_ocl.ctx || err != CL_SUCCESS) return 0;
+  g_ocl.q = g_ocl.p_clCreateCommandQueue(g_ocl.ctx, best, 0, &err);
+  if (!g_ocl.q || err != CL_SUCCESS) return 0;
+  g_ocl.prog = g_ocl.p_clCreateProgramWithSource(g_ocl.ctx, 1, &ocl_kernel_src, NULL, &err);
+  if (!g_ocl.prog || err != CL_SUCCESS) return 0;
+  err = g_ocl.p_clBuildProgram(g_ocl.prog, 1, &best, "", NULL, NULL);
+  if (err != CL_SUCCESS) {
+    char log[8192];
+    size_t len = 0;
+    log[0] = '\0';
+    if (g_ocl.p_clGetProgramBuildInfo)
+      g_ocl.p_clGetProgramBuildInfo(g_ocl.prog, best, CL_PROGRAM_BUILD_LOG, sizeof(log) - 1, log, &len);
+    fprintf(stderr, "[GPU] OpenCL kernel build failed (%d): %s\n", err, log);
+    return 0;
   }
-
-  row_ptr[0] = 0;
-  for (ITG r = 0; r < neq; r++) {
-    row_ptr[r + 1] += row_ptr[r];
-  }
-
-  /* Pass 2: Each thread scatters its sorted column chunk into the lower triangle AND fills diagonal + upper triangle */
-  #pragma omp parallel num_threads(nthreads)
-  {
-    int tid = omp_get_thread_num();
-    ITG c_start = ((ITG)tid * neq) / nthreads;
-    ITG c_end = ((ITG)(tid + 1) * neq) / nthreads;
-    int *my_offsets = &thread_counts[(size_t)tid * (size_t)neq];
-
-    for (ITG c = c_start; c < c_end; c++) {
-      int u_pos = (row_ptr[c + 1] - (int)icol[c]) - 1;
-      double diag_v = (ad[c] >= 0.0) ? 1.0 : -1.0;
-      col_idx[u_pos] = (int)c;
-      if (val_f64) val_f64[u_pos] = diag_v;
-      if (val_f32) val_f32[u_pos] = (float)diag_v;
-      u_pos++;
-
-      ITG kstart = col_offset[c];
-      ITG kend = col_offset[c + 1];
-      double dc = d_scale[c];
-      for (ITG k = kstart; k < kend; k++) {
-        ITG r = irow[k] - 1;
-        double v = au[k] * dc * d_scale[r];
-        col_idx[u_pos] = (int)r;
-        if (val_f64) val_f64[u_pos] = v;
-        if (val_f32) val_f32[u_pos] = (float)v;
-        u_pos++;
-
-        int l_pos = row_ptr[r] + (my_offsets[r]++);
-        col_idx[l_pos] = (int)c;
-        if (val_f64) val_f64[l_pos] = v;
-        if (val_f32) val_f32[l_pos] = (float)v;
-      }
-    }
-  }
-
-  SFREE(col_offset);
-  SFREE(thread_counts);
+  g_ocl.k_pap64 = g_ocl.p_clCreateKernel(g_ocl.prog, "k_pap64", &err);
+  g_ocl.k_pap32 = g_ocl.p_clCreateKernel(g_ocl.prog, "k_pap32", &err);
+  g_ocl.k_fin_alpha = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_alpha", &err);
+  g_ocl.k_xr = g_ocl.p_clCreateKernel(g_ocl.prog, "k_xr", &err);
+  g_ocl.k_fin_rr = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_rr", &err);
+  g_ocl.k_pz = g_ocl.p_clCreateKernel(g_ocl.prog, "k_pz", &err);
+  g_ocl.k_init = g_ocl.p_clCreateKernel(g_ocl.prog, "k_init", &err);
+  g_ocl.k_fin_init = g_ocl.p_clCreateKernel(g_ocl.prog, "k_fin_init", &err);
+  if (!g_ocl.k_pap64 || !g_ocl.k_pap32 || !g_ocl.k_fin_alpha || !g_ocl.k_xr ||
+      !g_ocl.k_fin_rr || !g_ocl.k_pz || !g_ocl.k_init || !g_ocl.k_fin_init)
+    return 0;
+  g_ocl.state = 1;
+  return 1;
 }
 
-static CUdeviceptr g_d_row_ptr = 0, g_d_col_idx = 0, g_d_val = 0;
-static CUdeviceptr g_d_x = 0, g_d_r = 0, g_d_p = 0, g_d_z = 0, g_d_red_buf = 0, g_d_state = 0;
-static size_t g_cap_n_bytes = 0, g_cap_val_bytes = 0;
-static int g_cap_n = 0, g_cap_nnz = 0;
-
-/* Solve on GPU in either pure float32 (use_f64=0) or full float64 (use_f64=1) */
-static int solve_cg_gpu(int n, int nnz, const int *row_ptr, const int *col_idx,
-                        const float *val_f32, const double *val_f64, int use_f64,
-                        const double *b_scaled, double *x_scaled,
-                        double tol_limit, ITG max_iter, ITG *out_iter,
-                        double *out_rr, int nthreads, double *t_h2d_ms, double *t_kern_ms) {
-  double t0 = ccx_prof_ms();
-  f_cuCtxSetCurrent(cuda_ctx);
-
-  int num_red_blocks = (n + 255) / 256;
-  if (num_red_blocks > 64) num_red_blocks = 64;
-  if (num_red_blocks < 1) num_red_blocks = 1;
-
-  size_t elem_sz = use_f64 ? sizeof(double) : sizeof(float);
-  size_t vec_bytes = (size_t)n * elem_sz;
-  size_t val_bytes = (size_t)nnz * elem_sz;
-  size_t max_red_bytes = 64 * 2 * sizeof(double);
-
-  if (n > g_cap_n || vec_bytes > g_cap_n_bytes) {
-    if (g_d_row_ptr) f_cuMemFree(g_d_row_ptr);
-    if (g_d_x) f_cuMemFree(g_d_x);
-    if (g_d_r) f_cuMemFree(g_d_r);
-    if (g_d_p) f_cuMemFree(g_d_p);
-    if (g_d_z) f_cuMemFree(g_d_z);
-    if (!g_d_red_buf) f_cuMemAlloc(&g_d_red_buf, max_red_bytes);
-    if (!g_d_state) f_cuMemAlloc(&g_d_state, sizeof(CgGpuState));
-    if (f_cuMemAlloc(&g_d_row_ptr, (size_t)(n + 1) * sizeof(int)) != CUDA_SUCCESS ||
-        f_cuMemAlloc(&g_d_x, vec_bytes) != CUDA_SUCCESS ||
-        f_cuMemAlloc(&g_d_r, vec_bytes) != CUDA_SUCCESS ||
-        f_cuMemAlloc(&g_d_p, vec_bytes) != CUDA_SUCCESS ||
-        f_cuMemAlloc(&g_d_z, vec_bytes) != CUDA_SUCCESS) {
-      g_cap_n = 0;
-      g_cap_n_bytes = 0;
-      return -1;
-    }
-    g_cap_n = n;
-    g_cap_n_bytes = vec_bytes;
-  }
-
-  if (nnz > g_cap_nnz || val_bytes > g_cap_val_bytes) {
-    if (g_d_col_idx) f_cuMemFree(g_d_col_idx);
-    if (g_d_val) f_cuMemFree(g_d_val);
-    if (f_cuMemAlloc(&g_d_col_idx, (size_t)nnz * sizeof(int)) != CUDA_SUCCESS ||
-        f_cuMemAlloc(&g_d_val, val_bytes) != CUDA_SUCCESS) {
-      g_cap_nnz = 0;
-      g_cap_val_bytes = 0;
-      return -1;
-    }
-    g_cap_nnz = nnz;
-    g_cap_val_bytes = val_bytes;
-  }
-
-  CUdeviceptr d_row_ptr = g_d_row_ptr, d_col_idx = g_d_col_idx, d_val = g_d_val;
-  CUdeviceptr d_x = g_d_x, d_r = g_d_r, d_p = g_d_p, d_z = g_d_z;
-  CUdeviceptr d_red_rr = g_d_red_buf;
-  CUdeviceptr d_red_ram = g_d_red_buf + (size_t)num_red_blocks * sizeof(double);
-  CUdeviceptr d_state = g_d_state;
-
-  f_cuMemcpyHtoD(d_row_ptr, row_ptr, (size_t)(n + 1) * sizeof(int));
-  f_cuMemcpyHtoD(d_col_idx, col_idx, (size_t)nnz * sizeof(int));
-  if (use_f64) {
-    f_cuMemcpyHtoD(d_val, val_f64, val_bytes);
-  } else {
-    f_cuMemcpyHtoD(d_val, val_f32, val_bytes);
-  }
-
-  double rr = 0.0;
-  float *h_vec_f32 = NULL;
-  if (!use_f64) {
-    NNEW(h_vec_f32, float, n);
-  }
-
-  #pragma omp parallel for reduction(+:rr) schedule(static) num_threads(nthreads)
-  for (int i = 0; i < n; i++) {
-    x_scaled[i] = 0.0;
-    double bi = b_scaled[i];
-    if (!use_f64) h_vec_f32[i] = (float)bi;
-    rr += bi * bi;
-  }
-
-  CgGpuState h_state;
-  memset(&h_state, 0, sizeof(h_state));
-  h_state.rr = rr;
-  h_state.ram = 1e30;
-
-  f_cuMemsetD32(d_x, 0, use_f64 ? ((size_t)n * 2) : (size_t)n);
-  if (use_f64) {
-    f_cuMemcpyHtoD(d_r, b_scaled, vec_bytes);
-    f_cuMemcpyHtoD(d_p, b_scaled, vec_bytes);
-  } else {
-    f_cuMemcpyHtoD(d_r, h_vec_f32, vec_bytes);
-    f_cuMemcpyHtoD(d_p, h_vec_f32, vec_bytes);
-  }
-  f_cuMemcpyHtoD(d_state, &h_state, sizeof(h_state));
-  double t1 = ccx_prof_ms();
-  *t_h2d_ms = t1 - t0;
-
-  unsigned int spmv_threads = 256;
-  unsigned int spmv_blocks = ((unsigned int)n * 8 + spmv_threads - 1) / spmv_threads;
-  unsigned int vec_threads = 256;
-  unsigned int vec_blocks = ((unsigned int)n + vec_threads - 1) / vec_threads;
-
-  CUfunction k_spmv = use_f64 ? fn_spmv_f64 : fn_spmv_f32;
-  CUfunction k_dot  = use_f64 ? fn_dot_f64  : fn_dot_f32;
-  CUfunction k_fpz  = fn_finish_pz;
-  CUfunction k_axpy = use_f64 ? fn_axpy_r_reduce_f64 : fn_axpy_r_reduce_f32;
-  CUfunction k_frr  = fn_finish_rr;
-  CUfunction k_xpay = use_f64 ? fn_xpay_f64 : fn_xpay_f32;
-
-  void *spmv_args[] = { &n, &d_row_ptr, &d_col_idx, &d_val, &d_p, &d_z };
-  void *dot_args[] = { &n, &d_p, &d_z, &d_red_rr };
-  void *fpz_args[] = { &num_red_blocks, &d_red_rr, &d_state };
-  void *axpy_args[] = { &n, &d_state, &d_x, &d_r, &d_p, &d_z, &d_red_rr, &d_red_ram };
-  void *frr_args[] = { &num_red_blocks, &d_red_rr, &d_red_ram, &d_state };
-  void *xpay_args[] = { &n, &d_state, &d_r, &d_p };
-
-  ITG total_iters = 0;
-  const ITG batch_size = 16;
-
-  for (ITG k = 1; k <= max_iter; ) {
-    ITG batch_end = k + batch_size - 1;
-    if (batch_end > max_iter) batch_end = max_iter;
-
-    for (ITG step = k; step <= batch_end; step++) {
-      f_cuLaunchKernel(k_spmv, spmv_blocks, 1, 1, spmv_threads, 1, 1, 0, NULL, spmv_args, NULL);
-      f_cuLaunchKernel(k_dot, (unsigned int)num_red_blocks, 1, 1, 256, 1, 1, 0, NULL, dot_args, NULL);
-      f_cuLaunchKernel(k_fpz, 1, 1, 1, 64, 1, 1, 0, NULL, fpz_args, NULL);
-      f_cuLaunchKernel(k_axpy, (unsigned int)num_red_blocks, 1, 1, 256, 1, 1, 0, NULL, axpy_args, NULL);
-      f_cuLaunchKernel(k_frr, 1, 1, 1, 64, 1, 1, 0, NULL, frr_args, NULL);
-      f_cuLaunchKernel(k_xpay, vec_blocks, 1, 1, vec_threads, 1, 1, 0, NULL, xpay_args, NULL);
-    }
-
-    total_iters = batch_end;
-    f_cuMemcpyDtoH(&h_state, d_state, sizeof(h_state));
-    if (h_state.ram <= tol_limit || h_state.pz == 0.0) {
-      break;
-    }
-    k = batch_end + 1;
-  }
-
-  if (use_f64) {
-    f_cuMemcpyDtoH(x_scaled, d_x, vec_bytes);
-  } else {
-    f_cuMemcpyDtoH(h_vec_f32, d_x, vec_bytes);
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int i = 0; i < n; i++) {
-      x_scaled[i] = (double)h_vec_f32[i];
-    }
-    SFREE(h_vec_f32);
-  }
-
-  double t2 = ccx_prof_ms();
-  *t_kern_ms = t2 - t1;
-  *out_iter = total_iters;
-  *out_rr = h_state.rr;
-  return 0;
-}
-
-/* Lock-free atomic sense-reversing spin-barrier to avoid winpthreads OS semaphore overhead in CPU CG */
+/* =====================================================================================
+   CPU fallback: lock-free parallel O(nzs) CSR builder + OpenMP Jacobi-scaled CG
+   ===================================================================================== */
 typedef struct {
   volatile int count;
   volatile int sense;
@@ -1229,21 +449,97 @@ static inline void spin_barrier_wait(SpinBarrier *b, int nthreads, int *local_se
   }
 }
 
-/* Load-balanced Multi-threaded OpenMP Full-CSR CG Solver (CPU fallback when CCX_NO_GPU=1 or no GPU) */
+/* Full symmetric diagonally-scaled CSR matrix A_scaled = D * A * D (D = diag(d_scale)).
+   Row layout: [upper entries ascending][diagonal][lower entries] (not sorted overall). */
+static void build_scaled_full_csr(const double *ad, const double *au, const ITG *icol, const ITG *irow,
+                                  ITG neq, ITG nzs, int nthreads,
+                                  double *d_scale, int *row_ptr, int *col_idx, double *val_f64) {
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (ITG i = 0; i < neq; i++) {
+    double aii = fabs(ad[i]);
+    d_scale[i] = (aii > 0.0) ? (1.0 / sqrt(aii)) : 1.0;
+  }
+
+  ITG *col_offset = NULL;
+  int *thread_counts = NULL;
+  NNEW(col_offset, ITG, neq + 1);
+  NNEW(thread_counts, int, (size_t)nthreads * (size_t)neq);
+
+  col_offset[0] = 0;
+  for (ITG i = 0; i < neq; i++) col_offset[i + 1] = col_offset[i] + icol[i];
+
+  /* Pass 1: each thread counts the entries of its column chunk per row */
+  #pragma omp parallel num_threads(nthreads)
+  {
+    int tid = omp_get_thread_num();
+    ITG c_start = ((ITG)tid * neq) / nthreads;
+    ITG c_end = ((ITG)(tid + 1) * neq) / nthreads;
+    int *my_counts = &thread_counts[(size_t)tid * (size_t)neq];
+    ITG k_start = col_offset[c_start];
+    ITG k_end = col_offset[c_end];
+    for (ITG k = k_start; k < k_end; k++) my_counts[irow[k] - 1]++;
+  }
+
+  /* Row lengths and per-thread write cursors */
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (ITG r = 0; r < neq; r++) {
+    int sum = 0;
+    for (int t = 0; t < nthreads; t++) {
+      int c = thread_counts[(size_t)t * (size_t)neq + r];
+      thread_counts[(size_t)t * (size_t)neq + r] = sum;
+      sum += c;
+    }
+    row_ptr[r + 1] = sum + 1 + (int)icol[r];
+  }
+  row_ptr[0] = 0;
+  for (ITG r = 0; r < neq; r++) row_ptr[r + 1] += row_ptr[r];
+
+  /* Pass 2: scatter the scaled values */
+  #pragma omp parallel num_threads(nthreads)
+  {
+    int tid = omp_get_thread_num();
+    ITG c_start = ((ITG)tid * neq) / nthreads;
+    ITG c_end = ((ITG)(tid + 1) * neq) / nthreads;
+    int *my_offsets = &thread_counts[(size_t)tid * (size_t)neq];
+    for (ITG c = c_start; c < c_end; c++) {
+      int u_pos = (row_ptr[c + 1] - (int)icol[c]) - 1;
+      double diag_v = (ad[c] >= 0.0) ? 1.0 : -1.0;
+      col_idx[u_pos] = (int)c;
+      val_f64[u_pos] = diag_v;
+      u_pos++;
+      ITG kstart = col_offset[c];
+      ITG kend = col_offset[c + 1];
+      double dc = d_scale[c];
+      for (ITG k = kstart; k < kend; k++) {
+        ITG r = irow[k] - 1;
+        double v = au[k] * dc * d_scale[r];
+        col_idx[u_pos] = (int)r;
+        val_f64[u_pos] = v;
+        u_pos++;
+        int l_pos = row_ptr[r] + (my_offsets[r]++);
+        col_idx[l_pos] = (int)c;
+        val_f64[l_pos] = v;
+      }
+    }
+  }
+  SFREE(col_offset);
+  SFREE(thread_counts);
+}
+
+/* Load-balanced multi-threaded OpenMP full-CSR CG (CPU fallback) */
 static int solve_cg_cpu_omp(int n, int nnz, const int *row_ptr, const int *col_idx,
                             const double *val_f64, const double *b_scaled, double *x_scaled,
                             double tol_limit, ITG max_iter, ITG *out_iter,
                             double *out_rr, int nthreads) {
   double *r = NULL, *p = NULL, *z = NULL;
   int *t_row_start = NULL;
-  double *t_red = NULL; /* 16 doubles (128 bytes) per thread to avoid false sharing */
+  double *t_red = NULL;
   NNEW(r, double, n);
   NNEW(p, double, n);
   NNEW(z, double, n);
   NNEW(t_row_start, int, nthreads + 1);
   NNEW(t_red, double, (size_t)nthreads * 16);
 
-  /* Partition rows so each thread processes an equal number of nonzeros (nnz / nthreads) */
   t_row_start[0] = 0;
   t_row_start[nthreads] = n;
   for (int t = 1; t < nthreads; t++) {
@@ -1282,38 +578,26 @@ static int solve_cg_cpu_omp(int n, int nnz, const int *row_ptr, const int *col_i
     double rr = rr_init;
 
     for (ITG k = 1; k <= max_iter; k++) {
-      /* 1. SpMV z = A * p and partial dot product (p, z) */
       double local_pz = 0.0;
       for (int i = rb; i < re; i++) {
-        int kstart = row_ptr[i];
-        int kend = row_ptr[i + 1];
+        int kstart = row_ptr[i], kend = row_ptr[i + 1];
         double sum = 0.0;
-        for (int jj = kstart; jj < kend; jj++) {
-          sum += val_f64[jj] * p[col_idx[jj]];
-        }
+        for (int jj = kstart; jj < kend; jj++) sum += val_f64[jj] * p[col_idx[jj]];
         z[i] = sum;
         local_pz += p[i] * sum;
       }
       t_red[tid * 16 + 0] = local_pz;
-
       spin_barrier_wait(&bar, nthreads, &local_sense);
 
       double pz = 0.0;
-      for (int t = 0; t < nthreads; t++) {
-        pz += t_red[t * 16 + 0];
-      }
+      for (int t = 0; t < nthreads; t++) pz += t_red[t * 16 + 0];
       if (pz == 0.0) {
-        if (tid == 0) {
-          total_iters = k;
-          final_rr = rr;
-        }
+        if (tid == 0) { total_iters = k; final_rr = rr; }
         break;
       }
       double qk = rr / pz;
 
-      /* 2. Update x and r, accumulate (r, r) and max |r| */
-      double local_rr = 0.0;
-      double local_ram = 0.0;
+      double local_rr = 0.0, local_ram = 0.0;
       for (int i = vb; i < ve; i++) {
         x_scaled[i] += qk * p[i];
         double ri = r[i] - qk * z[i];
@@ -1324,33 +608,21 @@ static int solve_cg_cpu_omp(int n, int nnz, const int *row_ptr, const int *col_i
       }
       t_red[tid * 16 + 1] = local_rr;
       t_red[tid * 16 + 2] = local_ram;
-
       spin_barrier_wait(&bar, nthreads, &local_sense);
 
-      double rr_new = 0.0;
-      double ram = 0.0;
+      double rr_new = 0.0, ram = 0.0;
       for (int t = 0; t < nthreads; t++) {
         rr_new += t_red[t * 16 + 1];
         double tr = t_red[t * 16 + 2];
         if (tr > ram) ram = tr;
       }
-
       if (ram <= tol_limit) {
-        if (tid == 0) {
-          total_iters = k;
-          final_rr = rr_new;
-        }
+        if (tid == 0) { total_iters = k; final_rr = rr_new; }
         break;
       }
-
       double ekm1 = rr_new / rr;
       rr = rr_new;
-
-      /* 3. Update search direction p */
-      for (int i = vb; i < ve; i++) {
-        p[i] = r[i] + ekm1 * p[i];
-      }
-
+      for (int i = vb; i < ve; i++) p[i] = r[i] + ekm1 * p[i];
       spin_barrier_wait(&bar, nthreads, &local_sense);
     }
   }
@@ -1365,6 +637,224 @@ static int solve_cg_cpu_omp(int n, int nnz, const int *row_ptr, const int *col_i
   return 0;
 }
 
+/* =====================================================================================
+   SELL-32 conversion (CSR -> sliced ELL, slot 0 = diagonal, zero padded slots)
+   ===================================================================================== */
+typedef struct {
+  int ns, tot;
+  int *so, *sw, *nbi;
+  double *v64;
+  float *v32;
+} SellMatrix;
+
+static int build_sell32(int n, const int *row_ptr, const int *col_idx, const double *val64,
+                        int use_fp32, SellMatrix *S, int nthreads) {
+  int ns = (n + SELL_CS - 1) / SELL_CS;
+  int *sw = (int *)calloc((size_t)ns, sizeof(int));
+  int *so = (int *)malloc((size_t)ns * sizeof(int));
+  if (!sw || !so) { free(sw); free(so); return 0; }
+  for (int i = 0; i < n; i++) {
+    int s = i >> 5;
+    int len = row_ptr[i + 1] - row_ptr[i];
+    if (len > sw[s]) sw[s] = len;
+  }
+  long long totll = 0;
+  for (int s = 0; s < ns; s++) {
+    so[s] = (int)totll;
+    totll += (long long)sw[s] * SELL_CS;
+  }
+  if (totll > 2147480000LL) { free(sw); free(so); return 0; }
+  int tot = (int)totll;
+  int *nbi = (int *)calloc((size_t)tot, sizeof(int));
+  double *v64 = (double *)calloc((size_t)tot, sizeof(double));
+  float *v32 = use_fp32 ? (float *)calloc((size_t)tot, sizeof(float)) : NULL;
+  if (!nbi || !v64 || (use_fp32 && !v32)) {
+    free(sw); free(so); free(nbi); free(v64); free(v32);
+    return 0;
+  }
+  #pragma omp parallel for schedule(static) num_threads(nthreads)
+  for (int i = 0; i < n; i++) {
+    int s = i >> 5, lane = i & 31;
+    int base = so[s] + lane;
+    int k0 = row_ptr[i], k1 = row_ptr[i + 1];
+    int dpos = -1;
+    for (int k = k0; k < k1; k++) { if (col_idx[k] == i) { dpos = k; break; } }
+    if (dpos < 0) continue; /* cannot happen for the matrix built above */
+    nbi[base] = i;
+    v64[base] = val64[dpos];
+    if (use_fp32) v32[base] = (float)val64[dpos];
+    int jj = 1;
+    for (int k = k0; k < k1; k++) {
+      if (k == dpos) continue;
+      int slot = base + (jj << 5);
+      nbi[slot] = col_idx[k];
+      v64[slot] = val64[k];
+      if (use_fp32) v32[slot] = (float)val64[k];
+      jj++;
+    }
+  }
+  S->ns = ns; S->tot = tot; S->so = so; S->sw = sw; S->nbi = nbi; S->v64 = v64; S->v32 = v32;
+  return 1;
+}
+
+static void free_sell32(SellMatrix *S) {
+  free(S->so); free(S->sw); free(S->nbi); free(S->v64); free(S->v32);
+  memset(S, 0, sizeof(*S));
+}
+
+/* =====================================================================================
+   OpenCL GPU CG solve
+   ===================================================================================== */
+static int solve_cg_opencl(int n, int nnz, const SellMatrix *S, int use_fp32,
+                           const double *b_scaled, double *x_scaled,
+                           double tol, ITG max_iter, int batch,
+                           ITG *out_iter, double *out_rr, int verbose,
+                           double *t_setup_ms, double *t_up_ms, double *t_solve_ms) {
+  OclState *o = &g_ocl;
+  cl_int err = CL_SUCCESS;
+  int ng = (n + WG_SIZE - 1) / WG_SIZE;
+  size_t gs_vec = (size_t)ng * WG_SIZE;
+  size_t ls_vec = WG_SIZE;
+  size_t gs_one = WG_SIZE;
+
+  /* device buffers (grown on demand, kept across solves) */
+  if (!ocl_ensure_buf(&o->d_so, &o->c_so, (size_t)S->ns * sizeof(cl_int))) return 0;
+  if (!ocl_ensure_buf(&o->d_sw, &o->c_sw, (size_t)S->ns * sizeof(cl_int))) return 0;
+  if (!ocl_ensure_buf(&o->d_nbi, &o->c_nbi, (size_t)S->tot * sizeof(cl_int))) return 0;
+  if (use_fp32) {
+    if (!ocl_ensure_buf(&o->d_val32, &o->c_val32, (size_t)S->tot * sizeof(float))) return 0;
+  } else {
+    if (!ocl_ensure_buf(&o->d_val64, &o->c_val64, (size_t)S->tot * sizeof(double))) return 0;
+  }
+  size_t vbytes = (size_t)n * sizeof(double);
+  if (!ocl_ensure_buf(&o->d_x, &o->c_x, vbytes)) return 0;
+  if (!ocl_ensure_buf(&o->d_r, &o->c_r, vbytes)) return 0;
+  if (!ocl_ensure_buf(&o->d_p, &o->c_p, vbytes)) return 0;
+  if (!ocl_ensure_buf(&o->d_y, &o->c_y, vbytes)) return 0;
+  if (!ocl_ensure_buf(&o->d_prr, &o->c_prr, (size_t)ng * sizeof(double))) return 0;
+  if (!ocl_ensure_buf(&o->d_pram, &o->c_pram, (size_t)ng * sizeof(double))) return 0;
+  if (!ocl_ensure_buf(&o->d_state, &o->c_state, OCL_STATE_N * sizeof(double))) return 0;
+
+  double t0 = ccx_prof_ms();
+  /* upload pattern + values + right-hand side */
+  if (o->p_clEnqueueWriteBuffer(o->q, o->d_so, CL_TRUE, 0, (size_t)S->ns * sizeof(cl_int), S->so, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  if (o->p_clEnqueueWriteBuffer(o->q, o->d_sw, CL_TRUE, 0, (size_t)S->ns * sizeof(cl_int), S->sw, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  if (o->p_clEnqueueWriteBuffer(o->q, o->d_nbi, CL_TRUE, 0, (size_t)S->tot * sizeof(cl_int), S->nbi, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  if (use_fp32) {
+    if (o->p_clEnqueueWriteBuffer(o->q, o->d_val32, CL_TRUE, 0, (size_t)S->tot * sizeof(float), S->v32, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  } else {
+    if (o->p_clEnqueueWriteBuffer(o->q, o->d_val64, CL_TRUE, 0, (size_t)S->tot * sizeof(double), S->v64, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  }
+  if (o->p_clEnqueueWriteBuffer(o->q, o->d_r, CL_TRUE, 0, vbytes, b_scaled, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  double t1 = ccx_prof_ms();
+
+  double tol2 = tol * tol;
+  int iter = 0;
+  double s[OCL_STATE_N];
+  memset(s, 0, sizeof(s));
+  int converged = 0, failed = 0;
+
+  /* kernels and their static arguments */
+  cl_kernel k_pap = use_fp32 ? o->k_pap32 : o->k_pap64;
+  cl_mem d_val = use_fp32 ? o->d_val32 : o->d_val64;
+  cl_int c_n = (cl_int)n, c_ng = (cl_int)ng;
+
+  /* init: x = 0, p = r = b; rr = b.b */
+  o->p_clSetKernelArg(o->k_init, 0, sizeof(cl_int), &c_n);
+  o->p_clSetKernelArg(o->k_init, 1, sizeof(cl_mem), &o->d_x);
+  o->p_clSetKernelArg(o->k_init, 2, sizeof(cl_mem), &o->d_r);
+  o->p_clSetKernelArg(o->k_init, 3, sizeof(cl_mem), &o->d_p);
+  o->p_clSetKernelArg(o->k_init, 4, sizeof(cl_mem), &o->d_prr);
+  if (o->p_clEnqueueNDRangeKernel(o->q, o->k_init, 1, NULL, &gs_vec, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  o->p_clSetKernelArg(o->k_fin_init, 0, sizeof(cl_int), &c_ng);
+  o->p_clSetKernelArg(o->k_fin_init, 1, sizeof(cl_mem), &o->d_prr);
+  o->p_clSetKernelArg(o->k_fin_init, 2, sizeof(cl_mem), &o->d_state);
+  if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_init, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) return 0;
+
+  double t2 = ccx_prof_ms();
+
+  while (iter < (int)max_iter && !converged && !failed) {
+    int bend = iter + batch;
+    if (bend > (int)max_iter) bend = (int)max_iter;
+    for (; iter < bend; iter++) {
+      /* y = A p and p.y */
+      o->p_clSetKernelArg(k_pap, 0, sizeof(cl_int), &c_n);
+      o->p_clSetKernelArg(k_pap, 1, sizeof(cl_mem), &o->d_so);
+      o->p_clSetKernelArg(k_pap, 2, sizeof(cl_mem), &o->d_sw);
+      o->p_clSetKernelArg(k_pap, 3, sizeof(cl_mem), &o->d_nbi);
+      o->p_clSetKernelArg(k_pap, 4, sizeof(cl_mem), &d_val);
+      o->p_clSetKernelArg(k_pap, 5, sizeof(cl_mem), &o->d_p);
+      o->p_clSetKernelArg(k_pap, 6, sizeof(cl_mem), &o->d_y);
+      o->p_clSetKernelArg(k_pap, 7, sizeof(cl_mem), &o->d_prr);
+      if (o->p_clEnqueueNDRangeKernel(o->q, k_pap, 1, NULL, &gs_vec, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      /* alpha = rr / (p.y) */
+      o->p_clSetKernelArg(o->k_fin_alpha, 0, sizeof(cl_int), &c_ng);
+      o->p_clSetKernelArg(o->k_fin_alpha, 1, sizeof(cl_mem), &o->d_prr);
+      o->p_clSetKernelArg(o->k_fin_alpha, 2, sizeof(cl_mem), &o->d_state);
+      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_alpha, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      /* x += alpha p; r -= alpha y; partial r.r, max|r| */
+      o->p_clSetKernelArg(o->k_xr, 0, sizeof(cl_int), &c_n);
+      o->p_clSetKernelArg(o->k_xr, 1, sizeof(cl_mem), &o->d_state);
+      o->p_clSetKernelArg(o->k_xr, 2, sizeof(cl_mem), &o->d_x);
+      o->p_clSetKernelArg(o->k_xr, 3, sizeof(cl_mem), &o->d_r);
+      o->p_clSetKernelArg(o->k_xr, 4, sizeof(cl_mem), &o->d_p);
+      o->p_clSetKernelArg(o->k_xr, 5, sizeof(cl_mem), &o->d_y);
+      o->p_clSetKernelArg(o->k_xr, 6, sizeof(cl_mem), &o->d_prr);
+      o->p_clSetKernelArg(o->k_xr, 7, sizeof(cl_mem), &o->d_pram);
+      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_xr, 1, NULL, &gs_vec, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      /* beta = rr_new / rr_old; rr = rr_new */
+      o->p_clSetKernelArg(o->k_fin_rr, 0, sizeof(cl_int), &c_ng);
+      o->p_clSetKernelArg(o->k_fin_rr, 1, sizeof(cl_mem), &o->d_prr);
+      o->p_clSetKernelArg(o->k_fin_rr, 2, sizeof(cl_mem), &o->d_pram);
+      o->p_clSetKernelArg(o->k_fin_rr, 3, sizeof(cl_mem), &o->d_state);
+      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_fin_rr, 1, NULL, &gs_one, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+      /* p = r + beta p */
+      o->p_clSetKernelArg(o->k_pz, 0, sizeof(cl_int), &c_n);
+      o->p_clSetKernelArg(o->k_pz, 1, sizeof(cl_mem), &o->d_state);
+      o->p_clSetKernelArg(o->k_pz, 2, sizeof(cl_mem), &o->d_r);
+      o->p_clSetKernelArg(o->k_pz, 3, sizeof(cl_mem), &o->d_p);
+      if (o->p_clEnqueueNDRangeKernel(o->q, o->k_pz, 1, NULL, &gs_vec, &ls_vec, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+    }
+    if (failed) break;
+    if (o->p_clEnqueueReadBuffer(o->q, o->d_state, CL_TRUE, 0, sizeof(s), s, 0, NULL, NULL) != CL_SUCCESS) { failed = 1; break; }
+    double bnorm2 = s[ST_BNORM] * s[ST_BNORM];
+    if (!(s[ST_RR] == s[ST_RR]) || !(s[ST_ALPHA] == s[ST_ALPHA])) { failed = 1; break; }
+    if (s[ST_RR] <= tol2 * bnorm2) converged = 1;
+    else if (s[ST_PY] <= 0.0 || s[ST_ALPHA] <= 0.0) { failed = 1; break; }
+    if (verbose) {
+      printf("  [GPU-CG] it=%d rel.res=%.3e (p.y=%.3e alpha=%.3e)\n", iter,
+             (s[ST_BNORM] > 0.0) ? sqrt(s[ST_RR]) / s[ST_BNORM] : 0.0, s[ST_PY], s[ST_ALPHA]);
+    }
+  }
+
+  double t3 = ccx_prof_ms();
+  if (failed) return 0;
+  if (o->p_clFinish(o->q) != CL_SUCCESS) return 0;
+  /* read back scaled solution */
+  if (o->p_clEnqueueReadBuffer(o->q, o->d_x, CL_TRUE, 0, (size_t)n * sizeof(double), x_scaled, 0, NULL, NULL) != CL_SUCCESS) return 0;
+  double t4 = ccx_prof_ms();
+
+  *out_iter = iter;
+  *out_rr = s[ST_RR];
+  if (t_setup_ms) *t_setup_ms = t1 - t0;
+  if (t_up_ms) *t_up_ms = t2 - t1;
+  if (t_solve_ms) *t_solve_ms = (t3 - t2) + (t4 - t3);
+
+  {
+    double bytes_iter = (double)S->tot * (use_fp32 ? 8.0 : 12.0) + (double)n * 8.0 * 8.0;
+    double bw = (iter > 0) ? (bytes_iter * iter) / ((t3 - t2) * 1e-3) / 1e9 : 0.0;
+    printf(" OpenCL SELL-32 CG: n=%d nnz=%d (SELL slots %d, %.1f%% padded) | fp32-matrix=%d | iters=%d | "
+           "relres=%.3e | upload %.1f ms | solve %.1f ms (%.0f GB/s eff.)\n",
+           n, nnz, S->tot, 100.0 * (S->tot - (double)nnz) / (double)S->tot, use_fp32, iter,
+           (s[ST_BNORM] > 0.0) ? sqrt(s[ST_RR]) / s[ST_BNORM] : 0.0, t1 - t0, t3 - t2, bw);
+    fflush(stdout);
+  }
+  return converged ? 1 : 2;
+}
+
+/* =====================================================================================
+   Entry point (called from preiter.c for isolver == 2, SOLVER=ITERATIVE SCALING)
+   ===================================================================================== */
 ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
                       const ITG *icol, const ITG *irow, ITG neq, ITG nzs,
                       double *eps, ITG *niter) {
@@ -1373,114 +863,119 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   if (env_omp && atoi(env_omp) > 0) nthreads = atoi(env_omp);
   if (nthreads < 1) nthreads = 1;
 
-  int use_gpu = init_cuda_driver();
-  double t0 = ccx_prof_ms();
+  if (neq == 0) { *niter = 0; *eps = 0.0; return 0; }
+  if (neq > 2147480000LL || nzs > 1073740000LL) {
+    printf(" *ERROR in ccx_fast_cg_solve: system too large for the 32-bit GPU solver path\n");
+    *niter = 0; *eps = 0.0; return 1;
+  }
+
+  double t_all0 = ccx_prof_ms();
   int n = (int)neq;
   int nnz_full = (int)(neq + 2 * nzs);
+  int use_gpu = ocl_init();
 
-  double *d_scale = NULL;
-  double *b_scaled = NULL;
-  double *x_scaled = NULL;
+  double *d_scale = NULL, *b_scaled = NULL, *x_scaled = NULL;
   NNEW(d_scale, double, neq);
   NNEW(b_scaled, double, neq);
   NNEW(x_scaled, double, neq);
+
+  int *row_ptr = NULL, *col_idx = NULL;
+  double *val_f64 = NULL;
+  NNEW(row_ptr, int, neq + 1);
+  NNEW(col_idx, int, nnz_full);
+  NNEW(val_f64, double, nnz_full);
+
+  /* CPU CSR build (also computes the symmetric diagonal scaling d_scale) */
+  build_scaled_full_csr(ad, au, icol, irow, neq, nzs, nthreads, d_scale, row_ptr, col_idx, val_f64);
 
   double qam = 0.0;
   ITG iam = 0;
   #pragma omp parallel for reduction(+:qam,iam) schedule(static) num_threads(nthreads)
   for (ITG i = 0; i < neq; i++) {
-    double aii = fabs(ad[i]);
-    double ds = (aii > 0.0) ? (1.0 / sqrt(aii)) : 1.0;
-    d_scale[i] = ds;
-    double bs = b[i] * ds;
+    double bs = b[i] * d_scale[i];
     b_scaled[i] = bs;
     double abs_bs = fabs(bs);
-    if (abs_bs > 1.e-20) {
-      qam += abs_bs;
-      iam++;
-    }
+    if (abs_bs > 1.e-20) { qam += abs_bs; iam++; }
   }
+  if (iam > 0) qam = qam / (double)neq;
+  double bnorm2 = 0.0;
+  #pragma omp parallel for reduction(+:bnorm2) schedule(static) num_threads(nthreads)
+  for (ITG i = 0; i < neq; i++) bnorm2 += b_scaled[i] * b_scaled[i];
 
-  if (iam > 0) {
-    qam = qam / (double)neq;
-  } else {
-    *niter = 0;
+  ITG iters_done = 0;
+  double rr_final = 0.0;
+  int gpu_result = 0;
+  double t_csr = ccx_prof_ms();
+
+  if (iam == 0) {
+    /* zero right-hand side: solution is zero */
     memset(b, 0, (size_t)neq * sizeof(double));
-    SFREE(d_scale);
-    SFREE(b_scaled);
-    SFREE(x_scaled);
+    *niter = 0; *eps = 0.0;
+    SFREE(d_scale); SFREE(b_scaled); SFREE(x_scaled);
+    SFREE(row_ptr); SFREE(col_idx); SFREE(val_f64);
     return 0;
   }
 
-  double tol_limit = 0.005 * qam;
-  /* Select float32 on GPU for moderate-sized systems (neq <= 100000) or when CCX_GPU_FP32=1 is set;
-     use float64 on GPU for large ill-conditioned 3D systems (neq > 100000) to avoid Krylov/eigenvalue stagnation */
-  int gpu_use_f64 = (neq > 100000) ? 1 : 0;
-  const char *env_gpu_fp32 = getenv("CCX_GPU_FP32");
-  if (env_gpu_fp32) {
-    gpu_use_f64 = (atoi(env_gpu_fp32) != 0) ? 0 : 1;
-  }
-
-  int *row_ptr = NULL;
-  int *col_idx = NULL;
-  float *val_f32 = NULL;
-  double *val_f64 = NULL;
-
-  NNEW(row_ptr, int, neq + 1);
-  NNEW(col_idx, int, nnz_full);
-  if (use_gpu && !gpu_use_f64) {
-    NNEW(val_f32, float, nnz_full);
-  } else {
-    NNEW(val_f64, double, nnz_full);
-  }
-
-  build_scaled_full_csr(ad, au, icol, irow, neq, nzs, nthreads,
-                        d_scale, row_ptr, col_idx, val_f64, val_f32);
-
-  double t_csr = ccx_prof_ms();
-  double t_h2d = 0.0, t_kern = 0.0;
-  ITG iters_done = 0;
-  double rr_final = 0.0;
-  int gpu_ok = -1;
+  const char *env_tol = getenv("CCX_GPU_TOL");
+  double tol = (env_tol && atof(env_tol) > 0.0) ? atof(env_tol) : 1e-8;
+  const char *env_maxit = getenv("CCX_GPU_MAXIT");
+  ITG max_iter = (env_maxit && atol(env_maxit) > 0) ? (ITG)atol(env_maxit) : (ITG)100000;
+  const char *env_batch = getenv("CCX_GPU_BATCH");
+  int batch = (env_batch && atoi(env_batch) > 0) ? atoi(env_batch) : 16;
+  const char *env_fp32 = getenv("CCX_GPU_FP32");
+  int use_fp32 = (env_fp32 && atoi(env_fp32) != 0) ? 1 : 0;
+  const char *env_verbose = getenv("CCX_GPU_VERBOSE");
+  int verbose = (env_verbose && atoi(env_verbose) != 0) ? 1 : 0;
+  int gpu_printed = 0;
 
   if (use_gpu) {
-    printf("Solving the system of equations using the GPU %s CSR iterative solver (%s)\n\n",
-           gpu_use_f64 ? "float64" : "float32", cuda_dev_name);
-    gpu_ok = solve_cg_gpu(n, nnz_full, row_ptr, col_idx, val_f32, val_f64, gpu_use_f64,
-                          b_scaled, x_scaled, tol_limit, *niter, &iters_done, &rr_final,
-                          nthreads, &t_h2d, &t_kern);
+    SellMatrix S;
+    memset(&S, 0, sizeof(S));
+    double t_setup = 0.0, t_up = 0.0, t_solve = 0.0;
+    if (build_sell32(n, row_ptr, col_idx, val_f64, use_fp32, &S, nthreads)) {
+      if (!gpu_printed) {
+        printf(" Solving the system of equations using the OpenCL GPU %s SELL-32 CG solver (%s)\n",
+               use_fp32 ? "float32-matrix/float64-vector" : "float64", g_ocl.devname);
+        fflush(stdout);
+        gpu_printed = 1;
+      }
+      gpu_result = solve_cg_opencl(n, nnz_full, &S, use_fp32,
+                                   b_scaled, x_scaled, tol, max_iter, batch,
+                                   &iters_done, &rr_final, verbose,
+                                   &t_setup, &t_up, &t_solve);
+      free_sell32(&S);
+    }
   }
 
-  if (gpu_ok != 0) {
-    if (!val_f64) {
-      NNEW(val_f64, double, nnz_full);
-      build_scaled_full_csr(ad, au, icol, irow, neq, nzs, nthreads,
-                            d_scale, row_ptr, col_idx, val_f64, NULL);
-    }
-    printf("Solving the system of equations using the OpenMP CSR iterative solver (%d threads)\n\n", nthreads);
+  int ran_on_gpu = (gpu_result == 1);
+  if (gpu_result == 2) {
+    /* did not reach the requested tolerance: fall back to the CPU solver for a safe answer */
+    printf(" *WARNING in ccx_fast_cg_solve: OpenCL CG stopped at rel.residual %.3e after %d iterations;"
+           " falling back to the OpenMP CSR CG\n", sqrt(rr_final / (bnorm2 > 0 ? bnorm2 : 1.0)), (int)iters_done);
+  }
+
+  if (!ran_on_gpu) {
+    double tol_limit = 0.005 * qam; /* same stopping rule as pcgsolver / previous CPU fallback */
+    printf(" Solving the system of equations using the OpenMP CSR iterative solver (%d threads)\n\n", nthreads);
     solve_cg_cpu_omp(n, nnz_full, row_ptr, col_idx, val_f64, b_scaled, x_scaled,
-                     tol_limit, *niter, &iters_done, &rr_final, nthreads);
+                     tol_limit, 5000000, &iters_done, &rr_final, nthreads);
   }
 
   #pragma omp parallel for schedule(static) num_threads(nthreads)
-  for (ITG i = 0; i < neq; i++) {
-    b[i] = x_scaled[i] * d_scale[i];
-  }
+  for (ITG i = 0; i < neq; i++) b[i] = x_scaled[i] * d_scale[i];
 
   double t_end = ccx_prof_ms();
-  CCX_PROF_LOG("fast_cg_solve: total=%.2f ms (csr_build=%.2f ms, gpu_h2d=%.2f ms, cg_loop=%.2f ms) [gpu=%d, f64=%d, nt=%d, niter=%d, neq=%d, nnz=%d]",
-               t_end - t0, t_csr - t0, t_h2d, (gpu_ok == 0) ? t_kern : (t_end - t_csr),
-               (gpu_ok == 0) ? 1 : 0, gpu_use_f64, nthreads, (int)iters_done, (int)neq, nnz_full);
+  CCX_PROF_LOG("fast_cg_solve: total=%.2f ms (csr_build=%.2f ms, gpu=%d, fp32=%d, nt=%d, niter=%d, neq=%d, nnz=%d)",
+               t_end - t_all0, t_csr - t_all0, ran_on_gpu, use_fp32, nthreads, (int)iters_done, (int)neq, nnz_full);
 
   *eps = rr_final;
   *niter = iters_done;
 
   SFREE(d_scale);
-  SFREE(row_ptr);
-  SFREE(col_idx);
-  if (val_f32) SFREE(val_f32);
-  if (val_f64) SFREE(val_f64);
   SFREE(b_scaled);
   SFREE(x_scaled);
+  SFREE(row_ptr);
+  SFREE(col_idx);
+  SFREE(val_f64);
   return 0;
 }
