@@ -3573,6 +3573,12 @@ static int solve_cg_opencl_block_amg(const BlockSell *B, const double *b_full, d
       !amg_enq_1wg(o->ak_fin_rz)) { ok = 0; goto amg_cleanup; }
   rr = bnorm2;
   rz = 0.0;
+  /* stagnation guard: AMG is the default path, so a problem it does not suit must
+     reach the block-PCG fallback quickly instead of running to max_iter.  Give up
+     when ||r|| has not halved (r.r not quartered) for AMG_STALL_IT iterations. */
+  const ITG AMG_STALL_IT = 2000;
+  double rr_best = bnorm2;
+  ITG it_best = 0;
   amg_stage = "loop";
   while (ok && !converged && iter < max_iter) {
     int nb = batch;
@@ -3618,6 +3624,8 @@ static int solve_cg_opencl_block_amg(const BlockSell *B, const double *b_full, d
       fflush(stdout);
     }
     if (rr <= tol2 * bnorm2) { converged = 1; break; }
+    if (rr < 0.25 * rr_best) { rr_best = rr; it_best = iter; }
+    else if (iter - it_best >= AMG_STALL_IT) { amg_stage = "stagnation"; ok = 0; break; }
     if (!(rr >= 0.0) || !(sth[AMG_ST_PY] > 0.0) || !(sth[AMG_ST_ALPHA] > 0.0) || !(rz > 0.0)) { ok = 0; break; }
   }
   if (ok && converged) {
@@ -4241,7 +4249,7 @@ ITG ccx_fast_cg_solve(const double *ad, const double *au, double *b,
   const char *env_prec = getenv("CCX_GPU_PREC");
   int prec_mode = (env_prec && atoi(env_prec) > 0) ? atoi(env_prec) : 0;
   const char *env_amg = getenv("CCX_GPU_AMG");
-  int use_amg = (env_amg && atoi(env_amg) != 0) ? 1 : 0;
+  int use_amg = !(env_amg && atoi(env_amg) == 0);   /* default on since round 5; CCX_GPU_AMG=0 = rigid-mode block PCG */
   double refine_eta = ccx_env_double("CCX_GPU_ETA", 1e-2);
   if (!(refine_eta > 0.0 && refine_eta < 1.0)) refine_eta = 1e-2;
   int gpu_printed = 0;

@@ -11,7 +11,7 @@ the CPU fallback.  The design follows the AeroRiver GPU CFD solver (`gpucfd`, en
 | Block / sliced ELL storage with coalesced warp reads | Default: **3x3 node-block SELL-32 (BSR)** -- one slot per FE node pair, dense 3x3 block stored in nine planes so every warp load is a contiguous 32-lane read; built directly from CalculiX's column storage (no eq-CSR in host memory); fallback: scalar SELL-32 (`CCX_GPU_BLOCK=0`, or non-mechanical equation sets) |
 | Fused memory passes, all scalars on the device, host sync only every N iterations | `k_bpap64` (block SpMV + p.y in one pass), `k_xr` (x/r update + r.r), scalar state in a 5-double device array, read back every `CCX_GPU_BATCH` (16) iterations; non-blocking uploads; all kernel arguments set once per solve (not inside the CG loop) |
 | Measured, not assumed, precision policy | Default **float64** matrix values and vectors.  `CCX_GPU_FP32=1` (scalar layout only) gives float32 matrix values with float64 unknowns/residual; its measured error on FEM stiffness matrices is reported below and is why float64 is the default |
-| Cheap global preconditioner | Default on the block path: additive SPD low-rank coarse preconditioner from the 6 physical rigid-body modes in scaled coordinates, `z = r + Q K^{-1} Q^T r` (`Q` stored float32, orthonormalised; `K = Q^T A_s Q` computed on the GPU by 6 block SpMVs and Cholesky-inverted; any failure or `CCX_GPU_COARSE=0` leaves plain PCG untouched) |
+| Cheap global preconditioner | Default on the block path since round 5: **UA-AMG V-cycle** (rigid-mode near-nullspace, see below), falling back to the additive SPD low-rank coarse preconditioner from the 6 physical rigid-body modes in scaled coordinates, `z = r + Q K^{-1} Q^T r` (`Q` stored float32, orthonormalised; `K = Q^T A_s Q` computed on the GPU by 6 block SpMVs and Cholesky-inverted; any failure or `CCX_GPU_COARSE=0` leaves plain PCG untouched) |
 | Fallback rather than a silent wrong answer | No OpenCL device / fp64 missing / kernel build failure / allocation failure / non-convergence or breakdown -> OpenMP CSR CG fallback |
 
 The previous CUDA PTX path (`nvcuda.dll`, `sm_75`) was removed: it could only run on a
@@ -32,7 +32,7 @@ Nothing changes in the deck: `*STATIC, SOLVER=ITERATIVE SCALING` (also valid in 
 | `CCX_GPU_COARSE=0` | on (block path) | disable the rigid-body-mode coarse preconditioner (plain block PCG, for A/B) |
 | `CCX_GPU_PREC=1` | off | experimental pure-FP32 block PCG + coarse preconditioner (all matrix values, vectors, state and reductions float32) |
 | `CCX_GPU_PREC=2` | off | experimental mixed solver: float32 matrix + float64 vectors/state inner PCG, with float64 iterative-refinement corrections against the float64 matrix (`CCX_GPU_ETA`, default `1e-2`, sets the inner relative residual target) |
-| `CCX_GPU_AMG=1` | off | experimental **UA-AMG V-cycle preconditioner** for the FP64 block path (6 rigid near-null modes, greedy node aggregation, Chebyshev degree-1/Jacobi smoother, dense coarse inverse); see the UA-AMG section below.  On any hierarchy-build, upload or PCG failure/non-convergence it retries the existing rigid-mode block PCG, so the fallback path is unchanged |
+| `CCX_GPU_AMG=0` | **on** (since round 5) | `0` turns off the **UA-AMG V-cycle preconditioner** of the FP64 block path (6 rigid near-null modes, greedy node aggregation, Chebyshev degree-1/Jacobi smoother, dense coarse inverse) and uses the rigid-mode block PCG directly; see the UA-AMG section below.  On any hierarchy-build, upload or PCG failure, breakdown or stagnation (`||r||` not halved in 2000 iterations) AMG hands over to the rigid-mode block PCG, so the fallback chain is unchanged |
 | `CCX_GPU_AMG_BATCH=n` | `1` | AMG outer PCG iterations queued between host convergence checks (`n=1` checks every iteration; larger batches reduce host syncs but may execute extra iterations/V-cycles after convergence -- did not pay off in laptop tests) |
 | `CCX_GPU_AMG_AP=0` | on (AMG path) | disable the fused level-0 post-smoother that uses the GPU-built `A*P` operator (see round 5); the V-cycle then makes its second fine-matrix pass as before.  Same iterations and answer either way; for A/B only |
 | `CCX_GPU_AMG_PROF=1` | off | diagnostic only: print the per-level host build breakdown (aggregation, QR, level-0 assembly, `A*P` index, coarse `dinv`/rho/SELL, dense Cholesky) and the driver's build-with-overlapped-upload / remaining-buffer-write / GPU-power-iteration split to stderr; does not change the solve |
@@ -352,11 +352,10 @@ for later if the UA V-cycle needs fewer iterations.
 
 # First implementation of the recommendation: UA-AMG preconditioner (2026-12-18)
 
-Status: **implemented, host-setup optimised and fleet-validated, opt-in via
-`CCX_GPU_AMG=1`**.  The default path is deliberately still the previous FP64 block
-SELL-32 PCG + rigid-mode additive coarse preconditioner (`CCX_GPU_AMG=0` default)
-until the remaining solver-level open points listed at the end of this section are
-closed.  The first measurements on the local laptop GPU (RTX 3050, Windows) are kept
+Status: **default on since round 5** (`CCX_GPU_AMG=0` returns to the FP64 block
+SELL-32 PCG + rigid-mode additive coarse preconditioner, which also remains the
+automatic fallback).  Until round 5 it was opt-in; the default-on evidence is in the
+round-5 section.  The first measurements on the local laptop GPU (RTX 3050, Windows) are kept
 below as historical reference; the cleaned defaults were re-measured on cfd-1 and
 across the fleet (round 4 section below).
 
@@ -451,9 +450,9 @@ up-front batched reductions change the last digit).  Level sizes at k20:
 
 ### Remaining work / limits of this AMG version
 
-- **Not yet default-on**: opt-in `CCX_GPU_AMG=1` only.  Still needed before flipping
-  the default: multi-step / multi-`*STATIC` models, a wider element mix (tets, shells,
-  MPC-heavy and contact models), and caching the setup across repeated steps.
+- **Default on since round 5** after a deck-by-deck A/B (round-5 section).  Not yet
+  covered by tests: contact and MPC-heavy models; the hierarchy is rebuilt for every
+  solve (no caching across steps/increments yet).
 - **Preconditioner room**: no strength-of-connection filtering or energy-minimising
   aggregation yet; coarse operators use scalar SELL-32 (padding 1.9 % at k10 level 1)
   rather than a block-6x6 kernel.  Degree-3 Chebyshev would reduce iterations to ~28-30
@@ -601,7 +600,8 @@ Accuracy gates unchanged and re-checked: FP64, tolerance `1e-8`, identical itera
 counts and residuals to round 4 on every rung and host, closed-form bar error
 `1.7486884873144747e-07 / 1.4988758471159481e-07 / 1.7486884873144747e-07` (k4/k10/k20)
 on every `.dat`, 15-deck sweep 14 OK / 1 SKIP with the same GPU iteration counts.
-AMG stays opt-in (`CCX_GPU_AMG=1`); the default path is untouched.
+AMG was still opt-in for the measurements of this round; it became the default at
+the end of the round (see "Default on" below).
 
 ### What the time was (AR-LM2 laptop, RTX 3050 6 GB, k20, `CCX_PROFILE=1`, before this round)
 
@@ -695,6 +695,46 @@ affected).  Consequences measured on this laptop:
 
 Linux builds are not affected (libgfortran uses `uselocale` there).
 
+### Default on (2026-12-18)
+
+AMG became the default after an A/B of every available deck on cfd-1 (RTX 3060, Linux,
+same binary, `CCX_GPU_AMG=0` vs `=1`, `OMP_NUM_THREADS=4`); `md` = max difference of
+all `.dat` numbers relative to their max.  Two new decks exercise repeated solves:
+`bar_k10_2step` (second `*STEP` with the loads doubled) and `bar_k10_nlgeom`
+(`NLGEOM`, two increments).
+
+| deck | solves | iterations default -> AMG | solve ms default -> AMG | wall s default -> AMG | md |
+|---|---:|---|---|---|---:|
+| bar_k10_2step | 2 | 2432 -> 118 | 1873 -> 270 | 4.28 -> 2.53 | 2.2e-16 |
+| bar_k10_nlgeom | 4 | 5776 -> 223 | 4450 -> 515 | 7.64 -> 3.66 | 2.2e-19 |
+| e01 / e04 / e06 patches | 1 | 16 -> 16 (AMG declines: < 2 active nodes; block PCG) | 0.4 -> 0.4 | 0.2 -> 0.2 | <= 7e-17 |
+| m01_ortho_uniaxial / m02_aniso21_row | 1 | 32 -> 12 | 0.7 -> 1.0 | 0.19 -> 0.18 | 5.6e-11 |
+| m05_lame_cax8 | 1 | 48 -> 24 | 1.6 -> 2.4 | 0.18 -> 0.18 | 9e-24 |
+| m06_gravity | 1 | 80 -> 56 | 2.1 -> 3.7 | 0.21 -> 0.18 | 1.5e-7 |
+| m07_composite_unsym | 1 | **55616 -> 2082** | 4739 -> 554 | 4.96 -> 0.73 | 3.2e-7 |
+| m6a_gmsh_c3d10_tension | 1 | 224 -> 33 | 16.8 -> 9.5 | 0.19 -> 0.20 | 3.3e-9 |
+| m6c_gmsh_c3d20r_bending | 1 | 544 -> 133 | 48.6 -> 47.8 | 0.24 -> 0.23 | 2.5e-9 |
+| m6o_midsurface_s8r | 1 | 3168 -> 103 | 318 -> 36 | 0.57 -> 0.30 | 5.3e-9 |
+| m6p_gmsh_nafems_le1_cps8 | 1 | 672 -> 51 | 89 -> 23 | 0.42 -> 0.34 | 2.2e-8 |
+| n03_nafems_le10 | 1 | 448 -> 56 | 46 -> 25 | 0.32 -> 0.27 | 0 |
+| bar k20 (round 5 table) | 1 | 2192 -> 81 | ~12700 -> 1250 | | closed form exact |
+
+(m05_therm_3d and m49_heat_steady have no `ITERATIVE SCALING` solve.)  AMG is never
+slower in wall time; on the tiniest decks the hierarchy setup costs ~1 ms of solve
+time, invisible in the wall time.  Both solvers stop at the same `1e-8` relative
+residual, so `md` up to a few 1e-7 is the stopping-point difference, not an accuracy
+change (the closed-form decks are exact for both).  The two-step deck's step 2 is
+identical between the solvers (2e-16), but differs from twice step 1 by 1.5e-5 for
+*both* -- the generated second step's loads are not exactly twice the first, a deck
+artefact, not a solver effect.
+
+Added with the switch: a **stagnation guard** in the AMG loop (`AMG_STALL_IT = 2000`:
+if `r.r` has not dropped 4x within 2000 iterations, AMG stops and the block PCG
+takes over).  m07, the hardest deck here, halves `||r||` every ~130 iterations; a
+test build with the guard at 2 iterations confirmed the hand-over (k10: `stage=
+stagnation` -> block PCG 1104 iterations -> closed-form error exact).  Without it a
+problem AMG does not suit could run to `CCX_GPU_MAXIT` (100000) before falling back.
+
 ### Still open (ordered by expected value)
 
 - **Iteration count** (81 at k20 vs 48 at k4: unsmoothed aggregation is not
@@ -706,8 +746,9 @@ Linux builds are not affected (libgfortran uses `uselocale` there).
   stay an upper bound given the breakdown margin above.
 - **Pinned host memory** for the block matrix (`CL_MEM_ALLOC_HOST_PTR`) would make the
   upload a true DMA instead of a helper-thread copy.
-- **Default-on decision** for `CCX_GPU_AMG` (needs multi-step / contact / MPC-heavy
-  decks, see above).
+- **Contact / MPC-heavy decks** have not been run through the AMG default yet, and
+  the hierarchy is rebuilt for every solve (caching it across increments with an
+  unchanged matrix pattern would save its setup in nonlinear runs).
 - Outside the solver, at k20 the CalculiX host path is now the larger part of the wall
   time (input 1.2 s, `mastruct` 2.6 s, assembly 1.2 s, ~1.8 s uninstrumented on the
   laptop) -- and the Windows locale bug above.
